@@ -105,8 +105,8 @@
     <div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div>
   </header>
   <article class="prose">
-    <p>模型已经读完一段 8000 token 的提示词，生成了第一个新 token。为了生成第二个，它需要再把前面 8000 个位置都跑一遍吗？如果每次都这样做，越长的对话就会积累越多重复工作。KV cache 的出发点很直接：找出下一步仍然需要、而且数值不会变化的结果，把它留下来。</p>
-    <p>这个想法同时带来两个后果。旧 token 的投影和前向计算可以省掉，生成会快很多；留下来的结果却要占用显存，而且新 query 仍需读取它们。因此，“有缓存”并不意味着不再处理历史。理解缓存的关键，是分清<strong>不必再算什么、仍然要读什么、什么时候又要多存一份</strong>。</p>
+    <p>读完 8000 个 token 的提示词、吐出第一个字之后，模型要生成第二个字——难道又要从头把前面 8000 个位置重算一遍？那样的话，对话越长，浪费在重复计算上的算力就越多。KV cache 的思路很朴素：把历史位置上<strong>后面还要用、且算过就不会再变</strong>的中间结果存下来，下一轮直接拿来用。</p>
+    <p>这一存，把推理的瓶颈也跟着换了个位置。旧 token 的投影和前向计算确实省掉了，但留下来的历史要吃显存，而且每生成一个新 token，新 query 还得把整段历史从显存里扫一遍。把 KV cache 讲透，其实就是把三笔账算明白：哪些东西不用再算、哪些东西每步还要重读，以及什么情况下缓存会跟着变大。</p>
     <nav class="toc" aria-label="文章目录"><b>目录</b><ol>
       <li><a href="#attention">先算清楚一行 attention</a></li>
       <li><a href="#reuse">旧 K/V 为什么不会变</a></li>
@@ -123,45 +123,45 @@
 
     <section id="attention" data-math-scope="attention">
       <h2>1. 先算清楚一行 attention</h2>
-      <p>假设我们只看一个 attention 层、一个头。位置 \(t\) 的 hidden state 经过三组投影，得到 query \(q_t\)、key \(k_t\) 和 value \(v_t\)。Query 用来询问“哪些历史位置与现在有关”；key 提供匹配用的向量；value 提供被加权汇总的内容。三者都是有 \(d\) 个分量的向量。</p>
-      <p>当前 query 与允许读取的每个 key 做点积。因果模型在位置 \(t\) 只能读取编号 \(0\) 到 \(t\) 的位置，所以包含自己。先把点积除以头维度的平方根，得到分数，再用 softmax 归一化：</p>
+      <p>先只看一层、一个头。位置 \(t\) 的 hidden state 经过三组线性投影，变成三个 \(d\) 维向量：query \(q_t\)、key \(k_t\) 和 value \(v_t\)。直观地说，\(q_t\) 拿着当前的问题去查历史，\(k_j\) 负责应答匹配，\(v_j\) 则是真正要被汇总出来的内容。</p>
+      <p>在因果模型里，位置 \(t\) 只能看到编号 \(0\) 到 \(t\) 的位置（包含自己）。先拿当前 \(q_t\) 和每个可见的 \(k_j\) 做点积、除以 \(\sqrt{d}\) 缩放得到打分，再做一遍 softmax 归一化成权重：</p>
       $$z_{t,j}=\frac{\htmlData{symbol=q}{q_t}^{\mathsf T}\htmlData{symbol=k}{k_j}}{\sqrt{\htmlData{symbol=d}{d}}},\qquad
       a_{t,j}=\frac{e^{z_{t,j}}}{\sum_{r=0}^{t}e^{z_{t,r}}},\qquad 0\le j\le t.$$
-      <p class="kv-equation-note">\(q_t\) 是当前位置的 query，\(k_j\) 是历史位置 \(j\) 的 key；\(d\) 是每个头的向量维度。\(a_{t,j}\) 是位置 \(j\) 的注意力权重，同一行权重的和为 1。</p>
-      <p>随后用这一行权重混合 value。输出仍然是一个 \(d\) 维向量：</p>
+      <p class="kv-equation-note">\(q_t\) 是当前位置的 query，\(k_j\) 是历史位置 \(j\) 的 key，\(d\) 是单头维度；\(a_{t,j}\) 是位置 \(j\) 分到的注意力权重，整行加起来等于 1。</p>
+      <p>接着按这组权重把对应的 value 加权求和，得到一个同样是 \(d\) 维的输出向量：</p>
       $$o_t=\sum_{j=0}^{t}a_{t,j}\htmlData{symbol=v}{v_j}.$$
-      <p>为方便手算，把 value 暂时看成标量。三个位置的已缩放分数为 \([0,\ln2,\ln3]\)，value 为 \([2,4,8]\)。取指数得到 \([1,2,3]\)，总和为 6，所以权重是 \([1/6,2/6,3/6]\)。最后输出 \(2/6+8/6+24/6=17/3\approx5.667\)。向量 value 的计算完全一样，只是对每个分量都做这次加权求和。</p>
+      <p>为了方便心算，先把 value 当成标量。假设三个位置缩放后的打分正好是 \([0,\ln2,\ln3]\)，对应的 value 是 \([2,4,8]\)。取指数得到 \([1,2,3]\)，总和为 6，归一化权重就是 \([1/6,2/6,3/6]\)，加权输出为 \(2/6+8/6+24/6=17/3\approx5.667\)。真正算向量时过程完全一样，只是对 \(d\) 个分量同时做这趟加权求和。</p>
       <figure class="kv-figure" id="attention-demo" data-demo="attention">
         <h3>一行 attention：分数怎样变成输出</h3>
-        <p class="fig-read">每一行始终代表同一个历史位置。上表跟踪归一化，下方条形显示该位置对最终输出贡献了多少，条形满宽统一表示 8。先逐步推进，再把 query 强度改成 0，观察为什么输出变成普通平均数。</p>
+        <p class="fig-read">表里每一行固定对应一个历史位置，下方条形图显示它对最终输出的加权贡献（满宽统一为 8）。可以一步步点下去看，再把 query 强度切到 0，看看输出为什么会退化成简单平均。</p>
         <div class="kv-small-controls"><label>Query 强度 <select id="query-scale"><option value="0">0 · 分数全为零</option><option value="1" selected>1 · 原始分数</option><option value="2">2 · 分数拉开</option></select></label></div>
         <div class="table-wrap"><table><thead><tr><th>位置</th><th>分数</th><th>指数</th><th>权重</th><th>Value</th></tr></thead><tbody id="attention-rows"></tbody></table></div>
         <div class="attn-bars" id="attention-bars"></div>
         <div class="attn-total"><span>加权输出</span><strong id="attention-total">尚未求和</strong><span id="attention-sum"></span></div>
         <div class="kv-controls" data-controls><button type="button" data-action="prev">上一步</button><button type="button" data-action="play">播放</button><button type="button" data-action="next">下一步</button><button type="button" data-action="reset">重置</button><input type="range" min="0" max="4" step="1" value="0" aria-label="attention 计算步骤"><output class="kv-step"></output></div>
         <div class="kv-caption" aria-live="polite"></div>
-        <figcaption>教学算例：query 强度为 \(\alpha\) 时，三个分数取 \([0,\alpha\ln2,\alpha\ln3]\)。value 保持不变，因而输出变化只来自权重变化。</figcaption>
+        <figcaption>算例中 query 强度为 \(\alpha\) 时，三个打分取 \([0,\alpha\ln2,\alpha\ln3]\)；value 始终不动，输出变化完全来自权重重新分配。</figcaption>
       </figure>
-      <p>注意这次计算读取了什么：一个当前 query、一排历史 key、一排历史 value。历史位置当时发出的 query 并没有出现在公式里。它已经完成了自己的任务，后来的 token 不需要再用它来提问。这就是缓存 K、V 而通常不缓存 Q 的直接原因。</p>
+      <p>回头看上面两个式子，位置 \(t\) 真正读进去的数据只有三样：当前的 \(q_t\)，以及历史上的全部 \(k_j\) 和 \(v_j\)。之前那些位置算过的 \(q_0,\dots,q_{t-1}\) 压根没出现——它们在当时已经算完各自的输出，后面的 token 再也用不到它们。这就是为什么推理引擎只存 K 和 V，从不存 Q。</p>
     </section>
 
     <section id="reuse">
       <h2>2. 旧 K/V 为什么不会变</h2>
-      <p>“后面还要用”只说明值得缓存，还不足以说明缓存正确。另一个必要条件是：追加新 token 后，已有 K/V 必须与重新计算的结果相同。因果 attention 给了我们这个条件。</p>
-      <p>先看第一层。位置 2 的输入来自它自己的 token embedding 和位置编码；attention 只能读位置 0、1、2。后来追加位置 3，不会进入位置 2 的可见范围，因此位置 2 的输出不变。第二层收到的旧位置输入也就不变，它产生的旧 K/V 同样不变。沿着层数继续推，所有层的旧位置都成立。逐 token 的 RMSNorm、MLP 和残差相加也不会让未来 token 反过来修改历史。</p>
-      <p>因此，已有前缀的每层 K/V 可以原样复用。新的 token 只需要计算自己的 hidden state、Q/K/V 和每层输出；它的 query 去读已保存的历史，然后把自己的 K/V 留给下一步。只要权重、输入前缀、位置编码和可见性规则一致，缓存路径应当与完整前向得到相同的结果，允许浮点运算顺序造成的小误差。</p>
-      <p>这也告诉我们什么时候要使缓存失效。修改第 100 个 token，不仅改变这一位置的 K/V，还会影响其后所有能看见它的位置；不能只替换一个槽位。切换 adapter、改变 RoPE 的频率配置，或换一套 attention mask，也可能改变缓存的含义。服务端的 <a href="/posts/prefix-caching/">prefix cache</a> 因而需要识别“同一段计算”，不能只比较一串表面相同的文本。</p>
-      <div class="kv-example"><strong>一个可执行的判断：</strong>固定一段输入，将最后一个 token 改掉。正确的因果前向中，之前所有位置的输出都应该不变。如果这个检查失败，先检查未来位置是否被 mask，缓存优化还不应该开始。</div>
+      <p>“后面还要用”只是缓存的动机，要想缓存不出错，还得满足一个更硬的条件：后面拼上新 token 之后，前面位置算出来的 K、V 不能跟着变。因果注意力恰好保证了这一点。</p>
+      <p>从第一层顺着往下推就看得很清楚。位置 2 进第一层时，只依赖自己的 token embedding 和位置编码；做 attention 时，因果 mask 又把它锁死在位置 0、1、2 里。哪怕后面追加了位置 3，位置 2 根本看不见它，输出自然纹丝不动。至于 RMSNorm、MLP 和残差连接，全都是逐 token 独立计算的，更不可能把未来信息倒灌回过去。这样一来，第二层在位置 2 拿到的输入不变，算出的 K、V 也不变——一路归纳到最后一层，所有层的旧 K、V 都和从头重算的结果完全一致。</p>
+      <p>所以，新 token 到来时只需要为自己跑一遍前向：在每一层算出自己的 Q、K、V，拿自己的 Q 去查缓存里的历史 K、V，再把新的 K、V 拼进缓存留给下一轮。只要模型权重、历史前缀、位置编码和 mask 规则都没动，走缓存算出的结果在数学上就与完整前向等价，实测差别只来自浮点加法的舍入顺序。</p>
+      <p>反过来，这也划清了缓存什么时候必须作废。如果你改掉了第 100 个 token，受影响的绝不只是第 100 个槽位本身——后面所有能看见它的位置都得重算，从这里往后的缓存全都不再有效。同样，换了 LoRA adapter、改了 RoPE 频率配置，或者换了 mask 规则，哪怕前面文本一字不差，算出来的 K、V 也不是同一回事。服务端做 <a href="/posts/prefix-caching/">prefix cache</a> 时，匹配键必须覆盖整段计算的上下文配置，光比对字符串是不够的。</p>
+      <div class="kv-example"><strong>动手测一下因果性：</strong>固定一段输入，只改最后一个 token，跑一遍完整前向。如果前面任意一个位置的输出跟着变了，说明未来信息已经漏过来了——先把 causal mask 修好，再去接 KV cache。</div>
     </section>
 
     <section id="lifecycle">
       <h2>3. Prefill、decode 与待消费的 token</h2>
-      <p>缓存保存模型已经处理过的输入位置所对应的 K/V。刚采样出的 token 会成为下一轮的输入，经过前向后才写入缓存。因此，输出长度和缓存长度之间有一个需要显式记录的时间差。</p>
-      <p>例如提示词有三个 token，编号为 0、1、2。Prefill 把它们一起送入模型：第一层并行计算三个位置，在因果 mask 下做 attention，并保存第一层的 K/V；第二层再处理第一层输出，保存第二层的 K/V。层与层仍然有依赖，不能因为位置并行就认为所有层同时执行。</p>
-      <p>全部层完成后，最后一个 prompt 位置产生 logits。采样器从 logits 选出第一个新 token，记为 \(y_0\)。这时缓存仍然只有 prompt 的三个位置。下一次前向才把 \(y_0\) 作为输入，使用绝对位置 3，算出并追加它的 K/V；随后得到预测 \(y_1\) 的 logits。</p>
+      <p>KV cache 里存的，是模型<strong>已经跑过前向</strong>的输入位置。刚采样出来的 token 还没进过模型，要等到下一轮被当作输入喂进去，它的 K、V 才会被写进缓存。也就是说，缓存长度永远比「已生成 token 总数」慢半拍。</p>
+      <p>拿一个 3 token 的提示词（位置 0、1、2）来看。<strong>Prefill</strong> 阶段把这三个 token 打包送进模型：第一层并行算出它们的 Q、K、V，在因果 mask 下做完 attention，把这 3 份 K、V 存进第一层缓存；接着输出传给第二层，第二层再算出并存下自己的 3 份 K、V（位置可以并行，但层与层依然只能串行推进）。</p>
+      <p>全部层跑完，最后一个 prompt 位置吐出 logits，采样器从中选出第一个输出 token \(y_0\)。注意此时缓存里仍然只有 prompt 的 3 个位置——\(y_0\) 还没经过任何一层。到了第一轮 <strong>decode</strong>，模型才把 \(y_0\) 当作输入、标上绝对位置 3 跑一遍前向，顺手把它的 K、V 追进各层缓存，最后用它的输出预测 \(y_1\)。</p>
       <figure class="kv-figure" id="lifecycle-demo" data-demo="lifecycle">
         <h3>一枚新 token，何时真正进入缓存？</h3>
-        <p class="fig-read">上方高亮当前执行的部件，下方每一行是一层自己的缓存。每格表示该层某个位置的一对 K/V。实心格已经写入，虚线格尚未写入；列的位置始终不变。</p>
+        <p class="fig-read">上方高亮当前正在干活的模块，下方每一行对应一层独立的 KV cache，每个格子是一对 K/V（实心表示已写入，虚线表示空槽）。</p>
         <div class="life-flow"><div class="life-node" data-node="0">第 1 层<small>投影 → attention → MLP</small></div><div class="life-node" data-node="1">第 2 层<small>投影 → attention → MLP</small></div><div class="life-node" data-node="2">采样器<small>logits → 新 token</small></div></div>
         <div class="life-grid" id="life-grid"></div>
         <div class="life-status"><div>模型本轮消费的输入<b id="life-input"></b></div><div>已采样、尚未消费的 token<b id="life-pending"></b></div></div>
@@ -169,14 +169,14 @@
         <div class="kv-caption" aria-live="polite"></div>
         <figcaption>模型包含两层，每层一个头，prompt 长度为 3。每格表示当前层一个输入位置对应的一对 K/V 向量。</figcaption>
       </figure>
-      <p>Prefill 一次处理很多已知 token，线性层能在矩阵乘中复用权重；decode 每条请求通常只带来一个新输入。新的输出又决定下一轮输入，所以单条请求的这些 decode 步骤串行发生。增加 batch 可以让不同请求在同一轮并行推进。</p>
-      <p>如果 prompt 长度为 \(P_0\)，最终生成 \(O\ge1\) 个输出，而且最后一个输出产生后立刻结束，那么最多有 \(P_0+O-1\) 个位置参与前向、写入 KV。最后采样出的那个 token 不必再被消费。容量准入也可以保守地按 \(P_0+O\) 预留，但统计“已用缓存长度”时应数已经处理的输入，不能直接拿已生成 token 数代替。</p>
+      <p>这两个阶段的计算形态截然不同。Prefill 一次喂进整段已知提示词，线性层可以把权重读出来给上百上千个 token 复用，算力吃得很满；decode 时单条请求每次只新进一个 token，而且必须等它吐出下一个字才能算下一步，只能串行推进——想提高并行度，得靠把多条请求凑成一个 batch 一起算。</p>
+      <p>把这半拍的时间差写进账本：若 prompt 长度为 \(P_0\)、总共生成 \(O\ge1\) 个 token 且吐出最后一个就立刻停掉，那么真正进过模型、写入缓存的位置只有 \(P_0+O-1\) 个——最后一个 token 直接交给用户，没必要再跑一遍前向。显存准入时可以保守地按 \(P_0+O\) 预留，但代码里维护已用缓存长度时，一定要数<strong>已处理过的输入位置</strong>，别顺手拿已生成 token 数去顶替。</p>
     </section>
 
     <section id="shapes" data-math-scope="shapes">
       <h2>4. 从一条序列到 GQA batch</h2>
-      <p>单头的公式很清楚，真正实现时却必须知道每条轴代表什么。设本轮有 \(B\) 条请求，每条输入 \(C\) 个新 token，模型 hidden size 为 \(D\)。输入张量便是 \(X\in\mathbb R^{B\times C\times D}\)。这里 \(C\) 是<strong>本次输入的长度</strong>；普通 decode 中 \(C=1\)。</p>
-      <p>Query 有 \(H_q\) 个头，缓存的 key/value 各有 \(H_{kv}\) 个头，每头维度为 \(d\)。先做投影，再拆出头这一维：</p>
+      <p>单头公式写出来很干净，落到代码里却得先把每个维度的含义对齐。设本轮 batch 里有 \(B\) 条请求，每条送进 \(C\) 个新 token（普通单步 decode 时 \(C=1\)，prefill 或 chunked prefill 时 \(C>1\)），模型隐藏维度为 \(D\)，输入张量就是 \(X\in\mathbb R^{B\times C\times D}\)。</p>
+      <p>Query 有 \(H_q\) 个头，缓存的 key/value 各有 \(H_{kv}\) 个头，每头维度为 \(d\)。先做线性投影，再拆出头这一维：</p>
       $$W_Q\in\mathbb R^{D\times H_qd},\qquad W_K,W_V\in\mathbb R^{D\times H_{kv}d}.$$
       <div class="table-wrap"><table><thead><tr><th>张量</th><th>按 batch、位置、头、分量排列</th><th>含义</th></tr></thead><tbody>
         <tr><td>输入 \(X\)</td><td>\([B,C,D]\)</td><td>本轮新输入</td></tr>
@@ -184,71 +184,69 @@
         <tr><td>新 \(K,V\)</td><td>各 \([B,C,H_{kv},d]\)</td><td>本轮要追加的 K/V</td></tr>
         <tr><td>追加后的 cache</td><td>各 \([B,P+C,H_{kv},d]\)</td><td>\(P\) 个旧位置加 \(C\) 个新位置</td></tr>
       </tbody></table></div>
-      <p class="kv-equation-note">\(B\)：请求数；\(C\)：本次新输入长度；\(P\)：调用前已有缓存长度；\(D\)：模型宽度；\(H_q,H_{kv}\)：query 与 KV 头数；\(d\)：每头维度。不同实现会交换轴顺序，元素总数不变。</p>
-      <p>这里假设 query、key 和 value 的每头维度相同。模型常取 \(D=H_qd\)，但投影的输入维度和输出维度在数学上可以不同；小实验采用不同的输入、输出宽度，reshape 由投影后的元素数决定。真正的模型配置还可能采用不同的 K/V 维度，应按各自形状计数。</p>
-      <p>在普通 MHA 中，query 和 KV 头一一对应，\(H_q=H_{kv}\)。GQA 让多个 query 头共享一组 K/V。例如 \(H_q=4,H_{kv}=2\)，query 头 0、1 读取 KV 头 0，query 头 2、3 读取 KV 头 1。共享的是 K/V 向量；每个 query 仍然计算自己的分数和权重。</p>
+      <p class="kv-equation-note">\(B\)：请求数；\(C\)：本次新输入长度；\(P\)：调用前已有缓存长度；\(D\)：模型宽度；\(H_q,H_{kv}\)：query 与 KV 头数；\(d\)：每头维度。不同框架可能会交换时间和头这两个轴的顺序（如 <code>[B, H, T, d]</code>），但元素总数不变。</p>
+      <p>这里默认 Q、K、V 的每头维度都是 \(d\)。实际模型大多取 \(D=H_qd\)，但投影矩阵的输入宽度和输出宽度不必相等（后面的 <code>lab.py</code> 里就故意用了不同的宽高，reshape 时按投影后的总维数拆头即可）；要是遇到 K、V 维度不同的架构，分别按各自的形状算就行。</p>
+      <p>在标准 MHA 里，query 头和 KV 头一一配对，\(H_q=H_{kv}\)。现代模型普遍改用 <strong>GQA</strong>（Grouped-Query Attention），让 \(G\) 个 query 头共享同一组 K/V。比如 \(H_q=4, H_{kv}=2\) 时，query 头 0、1 读 KV 头 0，query 头 2、3 读 KV 头 1——大家只是共用底层的 K/V 向量，每个 query 头依然算自己的打分和注意力权重：</p>
       $$\htmlData{symbol=g}{G}=\frac{\htmlData{symbol=hq}{H_q}}{\htmlData{symbol=hkv}{H_{kv}}},\qquad
       \operatorname{kvhead}(h)=\left\lfloor\frac{h}{G}\right\rfloor.$$
-      <p>上式中 \(G\) 是每组 query 头的数量，\(h\) 是从 0 开始的 query 头编号，假设头按组连续排列且 \(H_q\) 能被 \(H_{kv}\) 整除。GQA 缓存保存 \(H_{kv}\) 份。参考代码用 <code>repeat</code> 展开头对应关系；高效 kernel 通过头索引直接复用底层 K/V。</p>
-      <p>把请求组成 batch 后，还有一个独立问题：各请求的历史长度往往不同。短请求为了矩阵布局而补出的槽位必须被 mask。零 key 与 query 的点积是 0，softmax 仍可能给它分配概率；对应的零 value 会稀释真实输出。将补齐位置的分数置为负无穷，才能使它的 softmax 权重归零。</p>
+      <p>其中 \(G\) 是每组包含的 query 头数，\(h\) 是从 0 开始的 query 头编号（假设按组连续排列且 \(H_{kv}\) 整除 \(H_q\)）。显存里只存 \(H_{kv}\) 份 K/V：写参考代码时可以用 <code>repeat</code> 把 K/V 展开成 \(H_q\) 份图省事，生产级 kernel 则直接按 \(\operatorname{kvhead}(h)\) 寻址，不额外拷贝内存。</p>
+      <p>把多条请求拼成 batch 时，还有一个绕不开的坑：每条请求的历史长度往往不一样。如果为了对齐张量形状在短请求上补了零，千万别以为「key 和 value 都是 0 就没事」——零 key 和 query 的点积等于 0，而 \(e^0 = 1\)，softmax 照样会给这些空槽分出正权重，再拿零 value 一加权，真实输出就被凭空稀释了。正确做法是把所有 padding 槽位的打分直接设为 \(-\infty\)，让它们的权重彻底归零。</p>
     </section>
 
     <section id="positions" data-math-scope="positions">
       <h2>5. 追加多个 token 时，位置与 mask 怎样对齐</h2>
-      <p>缓存把一次完整前向拆成了多次调用，但没有重置序列的位置。已有 \(P=3\) 个位置时，新送入的两个 token 应使用位置 3、4。RoPE 要用正确的位置旋转 query 和 key；缓存里的 key 也必须与当前 query 使用同一套位置编码约定。</p>
-      <p>位置编码之外，还要构造正确的 causal mask。记本次 chunk 长度为 \(C\)，本次 query 的局部编号为 \(i\)，则它的绝对位置是 \(P+i\)。追加后共有 \(P+C\) 个 key，key 的全局编号为 \(j\)。允许读取的条件是：</p>
+      <p>用了缓存，只是把一次长前向拆成了多次短调用，序列本身的时间轴并没有清零。前面已经缓存了 \(P=3\) 个位置，本轮再送进 2 个新 token，它们的位置编号必须是 3 和 4。RoPE 旋转 Q 和 K 时要传绝对位置，缓存里存的 K 也必须按同一套位置约定旋转过，否则两边的相对位置就全乱套了。</p>
+      <p>比 RoPE 更容易写错的是 causal mask。设本轮新送进 \(C\) 个 token，第 \(i\) 个 query 在本轮 chunk 里的局部编号是 \(i\)，放回整条序列，它的绝对位置是 \(P+i\)；把新 K/V 拼上去之后，缓存里一共有 \(P+C\) 个 key，全局编号为 \(j\)。把两边对齐到同一套全局坐标，可见性规则一句话就能写清：</p>
       $$\operatorname{allowed}[i,j]=\bigl(j\le \htmlData{symbol=p}{P}+i\bigr),\qquad
       0\le i&lt;\htmlData{symbol=c}{C},\quad 0\le j&lt;P+C.$$
-      <p class="kv-equation-note">\(P\) 是调用前已经缓存的 token 数；\(C\) 是本次新增输入数；\(i\) 从本次 chunk 的 0 开始，\(j\) 从整段历史的 0 开始。比较之前必须把它们放到同一个坐标系。</p>
-      <p>取 \(P=3,C=2\)，query 长度为 2，key 长度为 5，所以 mask 是 \(2\times5\)。Query 3 可以看 key 0、1、2、3，不能看 key 4；query 4 则能看全部五个。两份新 K/V 可以一起算出、一起写入；causal mask 根据各 query 的绝对位置决定本行的可见范围。</p>
+      <p class="kv-equation-note">\(P\) 是调用前已缓存的 token 数，\(C\) 是本轮新输入长度；\(i\) 是本轮 chunk 内的局部下标，\(j\) 是整段历史的全局下标。</p>
+      <p>代个具体数看：\(P=3, C=2\) 时，query 有 2 个、key 有 5 个，mask 是一个 \(2\times 5\) 的矩形。两份新 K/V 可以一口气算完写进缓存，但到了 attention 里，位置 3 的 query 只能看 key 0～3（不能偷看位置 4），位置 4 的 query 才看得到全部 5 个。如果顺手套了一个从左上角对齐的局部下三角，位置 3 就只能看到 key 0——张量形状完全合法，程序不会报错，算出来的数却已经面目全非。</p>
       <figure class="kv-figure" id="mask-demo" data-demo="mask">
         <h3>缓存存在，但因果坐标不能从零重来</h3>
-        <p class="fig-read">横轴是整段历史的 key 编号，纵轴是本轮 query 的绝对位置。勾选格参与 softmax；叉号格被排除。演示假设有效分数全相等，value 依次为 1、2、3…，这样可以直接用平均数核对输出。</p>
+        <p class="fig-read">横轴是整段历史的 key 编号，纵轴是本轮 query 的绝对位置；勾选的格子参与 softmax，叉号被屏蔽。这里故意让所有可见位置的打分相等，并把 value 设为 1、2、3…，这样口算平均数就能验算输出。</p>
         <div class="kv-small-controls"><label>旧历史 P <select id="mask-prefix"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option></select></label><label>新输入 C <select id="mask-chunk"><option>1</option><option selected>2</option><option>3</option></select></label></div>
         <div class="kv-small-controls"><label><input type="checkbox" id="mask-wrong"> 对照：误用从零开始的局部三角</label></div>
         <div class="mask-scroll"><div class="mask-grid" id="mask-grid"></div></div>
         <div class="mask-value" id="mask-value"></div>
         <div class="kv-controls" data-controls><button type="button" data-action="prev">上一步</button><button type="button" data-action="play">播放</button><button type="button" data-action="next">下一步</button><button type="button" data-action="reset">重置</button><input type="range" min="0" max="3" step="1" value="0" aria-label="带缓存的 causal mask 步骤"><output class="kv-step"></output></div>
         <div class="kv-caption" aria-live="polite"></div>
-        <figcaption>默认输入下，正确输出依次为 2.5、3；错误局部 mask 给出 1、1.5。张量形状完全兼容，因此这类错误通常不会触发 shape 报错。</figcaption>
+        <figcaption>默认参数（\(P=3,C=2\)）下，正确输出是 2.5 和 3；误用局部下三角则会算出 1 和 1.5——而且全程不会有任何 shape 报错。</figcaption>
       </figure>
-      <p>物理地址还会带来第三套编号。例如滑动窗口只分配 4 个槽位，位置 5 可以写入槽位 \(5\bmod4=1\)，但它的 RoPE 位置仍然是 5。窗口里当前保存了哪些绝对位置，必须由缓存管理器记录。使用 <a href="/posts/paged-attention/">PagedAttention</a> 后，页表负责定位物理地址，RoPE 继续使用序列的绝对位置。</p>
-      <p>对不同长度的 batch，请求 A 可能已有 3 个位置，请求 B 只有 1 个。它们本轮新输入的位置、有效 key 长度和 mask 都要按请求计算。框架中用于表示当前位置的参数也不一定等于张量的物理长度，尤其在 padding、预分配或滑动窗口存在时，先检查 API 的具体语义。</p>
+      <p>如果底层用了复用内存的数据结构，还会多出第三套坐标——<strong>物理槽位号</strong>。比如滑动窗口只开 4 个槽位，第 5 个 token 会循环覆盖到槽位 \(5\bmod 4=1\)，但做 RoPE 和因果判断时，它的逻辑位置依然是 5，必须由缓存管理器单独记下来。<a href="/posts/paged-attention/">PagedAttention</a> 也是同理：页表把逻辑位置映射到零散的物理页上，RoPE 和 mask 只认逻辑上的绝对位置。在不等长 batch、预分配缓存或滑动窗口里，张量的物理长度常常不等于当前序列的真实位置，调框架接口传位置参数前，先确认它要的是逻辑位置还是物理槽位。</p>
     </section>
 
     <section id="capacity" data-math-scope="capacity">
       <h2>6. 显存账本：一份历史有多大</h2>
-      <p>容量可以直接从张量形状推出来。只看<strong>一条请求、一个已编码 token</strong>：每层存 \(H_{kv}\) 个 key 向量和 \(H_{kv}\) 个 value 向量，各有 \(d\) 个元素。若模型有 \(L\) 层，每个缓存元素占 \(b_e\) 字节，那么每个 token 的 KV 大小是：</p>
+      <p>显存账本直接从张量形状就能算出来。先看<strong>单条请求、单个已编码 token</strong>：每一层要存 \(H_{kv}\) 个 key 和 \(H_{kv}\) 个 value，每个向量有 \(d\) 个数。设模型共 \(L\) 层、每个元素占 \(b_e\) 字节，每多存一个 token 的代价就是：</p>
       $$m_{\mathrm{token}}=2\,\htmlData{symbol=l}{L}\,\htmlData{symbol=hkv}{H_{kv}}\,\htmlData{symbol=d}{d}\,\htmlData{symbol=bytes}{b_e}\quad\text{字节/token}.$$
-      <p class="kv-equation-note">这里 \(L\) 是层数，\(H_{kv}\) 是每层 KV 头数，\(d\) 是每头维度，\(b_e\) 是每个元素的字节数。前面的 2 表示 key、value 两份，已经计入公式，不应再次乘 2。</p>
-      <p>若有 \(B\) 条请求，每条已缓存 \(S\) 个位置，所需有效数据容量为：</p>
+      <p class="kv-equation-note">前面的系数 2 已经把 K 和 V 两份都算进去了，后面代数字时别重复再乘一遍 2。</p>
+      <p>扩展到 \(B\) 条并发请求、每条已缓存 \(S\) 个位置，KV cache 的纯数据体积就是：</p>
       $$M_{\mathrm{KV}}=\htmlData{symbol=b}{B}\,\htmlData{symbol=s}{S}\,m_{\mathrm{token}}=2BLSH_{kv}db_e.$$
-      <p>这一处 \(B\) 是并发请求数，\(S\) 是每条请求的历史长度，单位是 token；它们分别沿请求轴和时间轴放大容量。不同请求长度为 \(S_r\) 时，用 \(\sum_r S_r\) 代替 \(BS\)。预分配空槽、分页尾部碎片和分配器开销还要另算。</p>
-      <p>取一个具体配置：32 层，8 个 KV 头，每头 128 维，缓存用 BF16，每元素 2 字节。计算得到</p>
+      <p>如果各条请求长度不一（记为 \(S_r\)），把 \(BS\) 换成总 token 数 \(\sum_r S_r\) 即可；实际部署时还得给预分配空槽、分页尾部的内部碎片和显存分配器留出余量。</p>
+      <p>代一组贴近常见 8B 模型的配置算一下：\(L=32\) 层，\(H_{kv}=8\) 个 KV 头，每头 \(d=128\) 维，BF16 存储（\(b_e=2\) 字节）：</p>
       $$m_{\mathrm{token}}=2\times32\times8\times128\times2
       =131072\ \mathrm{B}=128\ \mathrm{KiB}.$$
-      <p>这里使用二进制单位：1 KiB = 1024 B，1 GiB = 2³⁰ B。一条 8192 token 的历史占 \(8192\times128\,\mathrm{KiB}=1\,\mathrm{GiB}\)。32 条同长度请求就是 32 GiB。若只把 query 头数从 32 增到 64，同时保持 8 个 KV 头，缓存大小不变；query 的计算量可能增加，但它不在这个存储公式里。若把 KV 头从 8 改为 32，其余不变，缓存才会扩大到四倍。</p>
-      <p>请求的上下文越长，KV cache 占用越大。可用于 KV 的预算应先从设备总容量中扣除权重、临时工作区、通信缓冲区和其他常驻内存。假设扣除后确实剩下 16 GiB，而每条请求都要保证可存 10240 个已编码位置，每条需要 1.25 GiB，按这一项预算最多容纳 \(\lfloor16/1.25\rfloor=12\) 条。</p>
-      <p>多卡也不能简单把整个缓存公式除以 GPU 数。若 KV 头被分片，每张卡保存较少的头；若某些 KV 头被复制，每张卡仍要为副本付出容量。先写出每张卡实际持有的 \(H_{kv}\) 和请求集合，再算本地缓存。这和 <a href="/posts/distributed-inference/">分布式推理</a> 中“权重分片、激活复制、缓存复制”是同一个问题。</p>
+      <p>按二进制单位算（\(1\,\mathrm{KiB}=1024\,\mathrm{B}\)，\(1\,\mathrm{GiB}=2^{30}\,\mathrm{B}\)），一条 8192 token 的对话正好占 \(8192\times128\,\mathrm{KiB}=1\,\mathrm{GiB}\)，32 条并发就是 32 GiB。注意公式里压根没有 \(H_q\)：把 query 头数从 32 翻到 64，只要 KV 头数还守在 8，缓存体积一字节都不会多；反过来，要是退回 MHA 把 KV 头数从 8 拉到 32，显存立刻暴涨到 4 倍。</p>
+      <p>线上做并发准入时，先从单卡总显存里扣掉模型权重、激活工作区、通信缓冲区等常驻开销，剩下的才是 KV 预算。比如扣除后还剩 16 GiB，按上面的配置，每条请求如果要兜底存下 10240 个 token（1.25 GiB），并发上限就是 \(\lfloor16/1.25\rfloor=12\) 条。</p>
+      <p>换成多卡部署，也别顺手把总容量除以卡数就完事。张量并行切得动 KV 头时，每张卡确实只存分给自己的那几个头；可一旦卡数超过 \(H_{kv}\)，或者开了数据并行，每张卡都得为复制出来的 KV 副本买单。最稳妥的算法永远是先数清<strong>单张卡本地握着几个 \(H_{kv}\)、服务哪几条请求</strong>，再套回上面的公式——这和 <a href="/posts/distributed-inference/">分布式推理</a> 里“权重分片、激活复制、缓存复制”是同一本账。</p>
     </section>
 
     <section id="bandwidth" data-math-scope="bandwidth">
       <h2>7. 缓存省计算，为什么还会越来越慢</h2>
-      <p>缓存省掉了旧 token 的重新投影和整层前向，却没有从 attention 公式里删除旧位置。标准 dense attention 的一个新 query 仍需要与所有可见 key 做匹配，再按权重读取 value。所以缓存越长，一步 decode 要扫描的数据通常越多。</p>
-      <p>先估计计算量。对单层、单个 decode 输入，一条请求有 \(H_q\) 个 query 头，每个头读取 \(S\) 个历史位置，每个向量有 \(d\) 维。QK 点积约做 \(2H_qSd\) FLOPs，加权求和 V 再做约 \(2H_qSd\) FLOPs。每个乘加按 2 FLOPs 计，忽略 softmax 等较小项：</p>
+      <p>KV cache 省掉了历史 token 的投影和 MLP 重算，却没法把它们从 attention 公式里抹掉。在标准稠密注意力里，每吐一个新 token，它的 query 还是得把全部可见的历史 key 匹配一遍、再把对应的 value 加权读出来。上下文越长，每一步 decode 要拖过显存带宽的数据就越多。</p>
+      <p>先算一轮 decode 在 attention 上的计算量。单层单请求有 \(H_q\) 个 query 头，每个头要和 \(S\) 个 \(d\) 维 key 做点积（约 \(2H_qSd\) FLOPs，一次乘加算 2 FLOPs），再对 \(S\) 个 value 加权求和（同样约 \(2H_qSd\) FLOPs）。忽略 softmax 这类小项，全模型 \(L\) 层、\(B\) 条请求合起来大约是：</p>
       $$F_{\mathrm{attn}}\approx4\,\htmlData{symbol=b}{B}\,\htmlData{symbol=l}{L}\,\htmlData{symbol=hq}{H_q}\,\htmlData{symbol=s}{S}\,\htmlData{symbol=d}{d}.$$
-      <p class="kv-equation-note">\(B\) 是本轮解码请求数，\(L\) 是层数，\(H_q\) 是 query 头数，\(S\) 是每条历史长度，\(d\) 是头维度。这是计算量；刚才的显存公式则使用 KV 头数 \(H_{kv}\)。</p>
-      <p>再估计内存读取。若每份历史 K/V 从 HBM 读取一次，GQA 组内充分复用，忽略当前 Q 和少量输出，读字节数就接近 \(M_{\mathrm{KV}}\)。一轮的理想读取时间为：</p>
+      <p class="kv-equation-note">注意这里乘的是 query 头数 \(H_q\)，因为每个 query 头都要各自算一套点积和加权和；显存读写那边看的则是 \(H_{kv}\)。</p>
+      <p>再看显存读取。理想情况下，整份历史 K/V 在这一步只从 HBM 读一遍、组内 \(G\) 个 query 头在片上复用，忽略体量很小的当前 Q 和输出，搬运的总字节数就近似等于 \(M_{\mathrm{KV}}\)。设有效内存带宽为 \(\beta\)（字节/秒），单靠读 KV 就至少要花掉：</p>
       $$T_{\mathrm{KV}}\gtrsim \frac{2BLS\,\htmlData{symbol=hkv}{H_{kv}}d\,\htmlData{symbol=bytes}{b_e}}{\htmlData{symbol=beta}{\beta}}.$$
-      <p>分子里的 \(H_{kv}\) 是每层 KV 头数，\(b_e\) 是每个缓存元素的字节数；\(B,L,S,d\) 仍分别表示请求数、层数、历史长度和头维度。\(\beta\) 是用于这次读取的有效带宽，单位字节/秒。分子是这一轮要读的历史字节数，因此相除得到秒。缓存命中、kernel 的读取次数、访存布局和通信都会影响实际时间；这个估算首先帮助我们判断数量级。</p>
-      <p>沿用 128 KiB/token 的配置。8 条请求、每条 4096 token，共有 4 GiB 历史。把有效带宽设为 1 TiB/s 作为教学输入，则读一遍约需 \(4/1024\,\mathrm{s}=3.90625\,\mathrm{ms}\)。历史加倍而请求数不变，读取量也加倍。这个数还没有包括读模型权重、MLP、采样和调度的时间。</p>
-      <p>这说明了 batch 的一个不对称。线性层的权重可以被同轮多条请求复用；每条请求的 KV 历史却通常不同，batch 增加一条，就多一份要读的缓存。因此扩大 batch 能摊薄读权重的成本，却不会把每条请求的历史自动变成共享数据。GQA 通过减少 KV 头节省存储和读取；<a href="/posts/sparse-attention/">稀疏 attention</a> 改变读哪些历史；<a href="/posts/kv-cache-compression/">KV 压缩</a> 改变历史怎样表示。它们优化的是不同环节。</p>
-      <p>如果测到短上下文时很快，长上下文时每 token 延迟逐渐上升，可以先画出延迟与历史长度的关系，再对照缓存字节增长。如果连很短的上下文都出现大片 GPU 空隙，则应检查 CPU 提交、同步和调度。缓存账本给出一个可验证的解释，不应该代替时间线和实际测量。</p>
+      <p>拿前面 128 KiB/token 的配置代个数：8 条请求、每条 4096 token，整轮要扫 4 GiB 的历史数据。如果有效带宽按 1 TiB/s（1024 GiB/s）算，光把这 4 GiB 从 HBM 搬出来就要 \(4/1024\,\mathrm{s}=3.90625\,\mathrm{ms}\)，而且还没算读模型权重、跑 MLP、采样和调度开销。上下文翻倍到 8192，这笔搬运时间也直接翻倍。</p>
+      <p>这里藏着推理里一个很关键的不对称：线性层的权重是所有请求共享的，batch 越大，读一次权重的带宽成本被摊得越薄；可每条请求的对话历史各不相同，batch 每多加一条，要读的 KV cache 就实打实多出一份，摊不掉。正因为如此，长上下文高并发下的优化只能从公式里的不同因子下手：GQA 压低 \(H_{kv}\)，<a href="/posts/sparse-attention/">稀疏 attention</a> 砍掉不必读的 \(S\)，<a href="/posts/kv-cache-compression/">KV 压缩</a> 则去压缩 \(d\) 或 \(b_e\)。</p>
+      <p>排查延迟问题时，这笔账可以直接帮你分锅：如果短上下文跑得飞快、上下文一拉长单步延迟就跟着线性往上爬，多半撞上了 KV 扫描带宽；可如果连几百 token 的短请求都在 GPU 时间线上留出大片空隙，那瓶颈在 CPU 下发、同步或调度，跟 KV cache 没关系。</p>
     </section>
 
     <section id="implementation">
       <h2>8. 实现与排错：先比较数值，再讨论速度</h2>
-      <p>一个容易检查的参考实现可以先用连续数组。每层接收本轮 hidden state 和旧缓存，计算本轮 Q/K/V，用绝对位置处理 RoPE，再追加 K/V，最后构造带历史偏移的 mask：</p>
+      <p>写第一版实现时别急着上分页和预分配，先用最朴素的连续数组把数值跑对。每一层接住本轮输入和旧缓存，按顺序列出五步就行：投影出新 Q/K/V、用绝对位置做 RoPE、把新 K/V 拼到历史后面、构造带偏移的 causal mask、算 attention：</p>
       <pre><code># x_new: [B, C, D]；旧缓存已有 P 个位置
 q, k_new, v_new = project(x_new)
 positions = P + arange(C)
@@ -258,8 +256,8 @@ v = concatenate([v_cache, v_new], axis="time")
 allowed = key_positions[None, :] &lt;= positions[:, None]
 y = attention(q, k, v, allowed)
 return y, (k, v)</code></pre>
-      <p>当前 token 的 K/V 必须在 attention 的可读集合里，因为因果注意力允许关注自己。处理完这一层后，输出再进入下一层；不能拿第一层的 K/V 供所有层共用。生产实现通常通过预分配或页表写入，避免每一步 <code>concatenate</code> 都复制整段历史，但地址优化不应该改变上述可见性和数值关系。</p>
-      <p>验证时保留一个独立的完整前向路径。对同一段随机输入，分别一次算完、逐 token 计算、按不同 chunk 长度计算，比较每个位置的 attention 输出或最终 logits。逐元素的数值误差可以暴露概率分布的变化；argmax 只能检查选中的 token 是否一致。</p>
+      <p>注意两个顺序细节：新算出来的 K/V 必须先拼进缓存再做 attention，否则当前位置看不到自己；另外每一层各存各的缓存，绝不能把第一层的 K/V 拿去给后面的层用。线上系统当然不会每步 <code>concatenate</code> 重拷整段历史，而是改成预分配缓冲区或页表就地写入——但这只是换了内存布局，上面的可见性和数值结果不能有半点偏差。</p>
+      <p>验证缓存有没有写歪，最省心的办法是把<strong>不带缓存的完整前向</strong>留作标尺：喂进同一段随机输入，拿「一次算完」「逐 token 跑」「按不同 chunk 切开跑」三条路径的输出逐元素比对。别只拿 <code>argmax</code> 比生成的 token 一不一样——logits 偏了一点点，最大值可能碰巧没变，但分布早就错了，直接比每个位置的浮点误差才能第一时间抓出来。</p>
       <div class="table-wrap"><table><thead><tr><th>现象</th><th>优先检查</th><th>能区分问题的输入</th></tr></thead><tbody>
         <tr><td>第一个位置对，后面开始错</td><td>RoPE 位置或历史 mask 偏移</td><td>逐 token 与完整前向对比</td></tr>
         <tr><td>单 token 正常，chunk 出错</td><td>非方形 causal mask 的对齐</td><td>先缓存 3 个，再输入 2 个</td></tr>
@@ -268,8 +266,8 @@ return y, (k, v)</code></pre>
         <tr><td>数值正确，长序列越来越慢</td><td>KV 扫描、重复复制与内存带宽</td><td>固定 batch，只改变历史长度</td></tr>
       </tbody></table></div>
       <h3 id="sdpa-mask">接入 PyTorch SDPA 时，先检查 mask 的坐标</h3>
-      <p>一种典型故障是：完整 prompt 的输出正常，接上 KV cache 后，后续位置开始重复或偏离。此时可以先用三个历史位置、两个新 query 做最小复现，直接打印 2×5 的布尔 mask。PyTorch 2.14 的 SDPA 在非方形矩阵上将 <code>is_causal=True</code> 对齐到左上角；缓存追加需要用 query 的绝对位置判断可见范围。</p>
-      <p>以单头张量为例，Q 的形状为 <code>[1, 1, C, d]</code>，K/V 为 <code>[1, 1, P+C, d]</code>。P 是旧缓存长度，C 是新输入长度。显式构造 mask 后，把它作为这次调用的完整可见性规则：</p>
+      <p>线上经常碰到一个诡异现象：整段 prompt 一次跑完好好的，一接上 KV cache，续写的内容就开始复读或胡言乱语。遇到这种情况，先构造一个 \(P=3, C=2\) 的最小用例，把 \(2\times 5\) 的布尔 mask 打印出来看。在 PyTorch 2.14 的 <code>scaled_dot_product_attention</code> 里，当 Q、K 长度不等（非方形矩阵）时，传 <code>is_causal=True</code> 会把下三角对齐到<strong>左上角</strong>，而不是按缓存追加所需的绝对位置对齐。</p>
+      <p>保险的做法是自己显式算好布尔 mask，再把 <code>is_causal</code> 关掉。以单头张量 <code>q: [1, 1, C, d]</code>、<code>k, v: [1, 1, P+C, d]</code> 为例：</p>
       <pre><code>q_pos = P + torch.arange(C, device=q.device)
 k_pos = torch.arange(P + C, device=q.device)
 allowed = k_pos[None, :] &lt;= q_pos[:, None]
@@ -277,37 +275,37 @@ y = torch.nn.functional.scaled_dot_product_attention(
     q, k, v, attn_mask=allowed,
     is_causal=False, dropout_p=0.0,
 )</code></pre>
-      <p>当 P=3、C=2，第一行允许位置 0～3，第二行允许位置 0～4。对于单 token decode，若 K/V 恰好包含全部有效历史和当前输入，整行都可见。不等长 batch 还需把每条请求的有效长度或 padding mask 与这条因果规则取交集。用相同输入对比显式 mask 路径和完整前向，可以把索引问题与 kernel 数值误差分开定位。</p>
-      <p>浮点精度也属于接口。先用 FP64 的小输入建立参考，再检查 FP32/BF16 的合理误差范围。训练时的 dropout 应关闭，参考与增量路径应使用相同权重和位置配置。如果一个实现路径把中间结果舍入得更频繁，微小差异可能正常；明显的、随位置规律增长的差异则常常是索引或 mask 错误。</p>
+      <p>当 \(P=3, C=2\) 时，第一行放行位置 0～3，第二行放行位置 0～4。要是单步 decode（\(C=1\)）且没有 padding，整行全为 <code>True</code>，其实压根不需要 causal mask；但只要进了不等长 batch，就得把每条请求的 padding mask 和这条因果规则取交集。</p>
+      <p>做数值回归测试时，建议先关掉 dropout，用 FP64 小张量跑通——这一关误差应该贴近机器精度，任何索引、RoPE 或 mask 写错都会立刻暴露；确认逻辑无误后，再切回 FP32/BF16 看正常的舍入误差。如果误差随位置越走越大，别怪浮点精度，回去查位置编码和 mask。</p>
     </section>
 
     <section id="exercises">
       <h2>9. 计算与排错练习</h2>
-      <p>先写出判断，再展开解答。公式中使用的量会在每道题重新给出。</p>
+      <p>试着先自己算一遍，再点开参考解答核对。</p>
       <div class="kv-exercise" id="exercise-memory"><h3>练习 1：容量够不够</h3>
         <p>模型有 32 层，每层 8 个 KV 头，每头 128 维，K/V 都用 BF16（2 B/元素）。已扣除权重和临时内存后，KV 预算为 16 GiB。若每条请求需要保证存下 10240 个已编码 token，最多能容纳几条？如果只把 query 头数从 32 改为 64，答案变吗？</p>
-        <details><summary>展开参考解答</summary><p>每 token 为 \(2\times32\times8\times128\times2=131072\) B，即 128 KiB。每条需要 \(10240\times128\,\mathrm{KiB}=1.25\,\mathrm{GiB}\)，所以最多 \(\lfloor16/1.25\rfloor=12\) 条。</p><p>只改变 query 头数不会改变这份 KV 账本，因为缓存仍然只有 8 个 KV 头。query 计算量和其他临时内存可能变化，但题目已把 KV 预算固定为 16 GiB。</p></details>
+        <details><summary>展开参考解答</summary><p>每 token 占 \(2\times32\times8\times128\times2=131072\,\mathrm{B}=128\,\mathrm{KiB}\)。每条请求存满 10240 个 token 需要 \(10240\times128\,\mathrm{KiB}=1.25\,\mathrm{GiB}\)，在 16 GiB 预算下最多容纳 \(\lfloor16/1.25\rfloor=12\) 条。</p><p>只把 query 头数从 32 改到 64，答案<strong>不变</strong>。KV 缓存只看 \(H_{kv}=8\)，既然题目已经把 KV 预算固定在 16 GiB，上限仍然是 12 条。</p></details>
       </div>
       <div class="kv-exercise" id="exercise-mask"><h3>练习 2：没有 shape 错误的错误 mask</h3>
-        <p>已经缓存位置 0、1、2，本轮输入位置 3、4。写出正确的 2×5 布尔 mask。若所有有效分数相等，五个 value 为 [1,2,3,4,5]，两个 query 的输出各是多少？若误用局部下三角，又会是多少？</p>
+        <p>缓存里已有位置 0、1、2，本轮送入位置 3、4。写出正确的 \(2\times 5\) 布尔 mask。假设所有可见位置的打分都相同，五个 value 依次是 \([1,2,3,4,5]\)，两个 query 的输出各是多少？如果误用了左上对齐的局部下三角，又会算出多少？</p>
         <details><summary>展开参考解答</summary><pre><code>正确：Q3 → [1, 1, 1, 1, 0]
       Q4 → [1, 1, 1, 1, 1]
 错误：Q3 → [1, 0, 0, 0, 0]
-      Q4 → [1, 1, 0, 0, 0]</code></pre><p>等分数对应均匀权重。正确输出是 \((1+2+3+4)/4=2.5\) 和 \((1+2+3+4+5)/5=3\)。错误输出是 1 和 1.5。区别来自是否比较 \(j\le P+i\)，这里旧缓存长度 \(P=3\)。</p></details>
+      Q4 → [1, 1, 0, 0, 0]</code></pre><p>打分相等就是简单求平均。正确输出是 \((1+2+3+4)/4=2.5\) 和 \((1+2+3+4+5)/5=3\)；错误 mask 漏掉了旧缓存偏移 \(P=3\)，把条件写成了 \(j\le i\)，结果算出 1 和 1.5。</p></details>
       </div>
       <div class="kv-exercise" id="exercise-lifecycle"><h3>练习 3：输出与缓存的交接时刻</h3>
         <p>prompt 长 5，要求生成 3 个输出 token。第一个输出由 prefill 末尾的 logits 采样产生；第三个输出产生后立即结束。总共执行几次 decode 前向？结束前缓存对应多少个已编码位置？</p>
-        <details><summary>展开参考解答</summary><p>第一个输出还没有自己的 KV。需要两次 decode 前向：消费第一个输出以预测第二个，再消费第二个输出以预测第三个。</p><p>写入缓存的位置数是 \(5+2=7\)，也就是 prompt 长度 + 输出数 − 1。第三个输出已交给用户，但不再送回模型。如果之后继续生成，才需要把它消费并追加到缓存。</p></details>
+        <details><summary>展开参考解答</summary><p>共执行 <strong>2 次</strong> decode 前向：第一次喂进第 1 个输出 token 预测第 2 个，第二次喂进第 2 个预测第 3 个。</p><p>结束时缓存里一共写入了 \(5+2=7\) 个位置（即 \(P_0+O-1\)）。第 3 个输出直接返回给用户、没有再送回模型，自然不会进缓存；只有后续继续续写时，才会轮到它进前向。</p></details>
       </div>
       <div class="kv-exercise" id="exercise-bandwidth"><h3>练习 4：缓存读一次要多久</h3>
         <p>沿用每 token 128 KiB 的缓存配置。本轮有 8 条请求，每条已有 4096 个可见位置。假设历史 K/V 从 HBM 各读一次，有效带宽为 1 TiB/s。读取这些历史约需多久？历史变为 8192 时呢？</p>
-        <details><summary>展开参考解答</summary><p>总字节数是 \(8\times4096\times128\,\mathrm{KiB}=4\,\mathrm{GiB}\)。1 TiB/s = 1024 GiB/s，所以 \(4/1024\,\mathrm{s}=3.90625\,\mathrm{ms}\)。</p><p>历史加倍后，读取量为 8 GiB，对应 7.8125 ms。端到端耗时还包括权重读取、其他算子和调度。128 KiB/token 已包含 K、V 两份数据。</p></details>
+        <details><summary>展开参考解答</summary><p>整轮要读 \(8\times4096\times128\,\mathrm{KiB}=4\,\mathrm{GiB}\)（128 KiB/token 已经算进了 K 和 V 两份）。按 \(1\,\mathrm{TiB/s}=1024\,\mathrm{GiB/s}\) 算，光读 KV 约需 \(4/1024\,\mathrm{s}=3.90625\,\mathrm{ms}\)。</p><p>历史长度翻倍到 8192 后，读取量变成 8 GiB，对应耗时翻倍到 \(7.8125\,\mathrm{ms}\)。</p></details>
       </div>
     </section>
 
     <section id="lab">
       <h2>10. 运行 NumPy 实验</h2>
-      <p><a href="/posts/kv-cache/lab.py" download>下载 lab.py</a>。它实现单层 GQA 与 RoPE，保留完整前向、逐 token 和 chunk 三条执行路径。输入和权重用固定种子产生，不需要模型下载，也不需要 GPU。</p>
+      <p><a href="/posts/kv-cache/lab.py" download>下载 lab.py</a>，里面用纯 NumPy 写了一个带 RoPE 和 GQA 的单层注意力，并排实现「完整前向」「逐 token」「按 chunk 追加」三条路径。输入和权重都按固定随机种子生成，不用下权重，也不需要 GPU，CPU 上几秒就能跑完：</p>
       <pre><code>python3 -m pip install "numpy&gt;=1.24,&lt;3"
 python3 lab.py --seed 7 --chunk 3</code></pre>
       <p>正常输出应包含：</p>
@@ -315,9 +313,8 @@ python3 lab.py --seed 7 --chunk 3</code></pre>
 full vs chunks: PASS
 wrong mask detected: PASS
 128 KiB/token; 8192 tokens = 1.000 GiB</code></pre>
-      <p>最后一项容量计算使用 32 层、8 个 KV 头和 BF16；前面的正确性实验则使用更小的单层 FP64 张量。两者服务不同目的：小张量让每个索引都能检查，容量算例让显存量级接近实际模型。</p>
-      <p>先把 <code>--chunk</code> 改成 1、2、5、11，预测为什么结果应该不变，再运行验证。接着打开 <code>incremental()</code>，找到 <code>positions = np.arange(start, end)</code>，思考将它改为每块都从 0 开始会影响哪里。实验已主动构造一条错误 mask 路径并确认它与参考不同；你可以同样给错误 RoPE 位置增加一个检查。</p>
-      <p>最后把 <code>qh</code> 从 4 改为 8、保持 <code>kh=2</code>。query 头数会增加，K/V 缓存的元素数应保持不变。这一修改同时检验了 GQA 分组、投影形状和容量公式。完成这些数值检查后，再尝试预分配缓存，或进入 <a href="/posts/paged-attention/">PagedAttention</a>，把同一段逻辑历史放进不连续的物理页中。</p>
+      <p>其中前三项用单层 FP64 小张量做逐元素对齐，最后一行则是把正文里 32 层、8 KV 头、BF16 的显存账本再算一遍。</p>
+      <p>跑通之后可以顺手改三处试试。第一，把 <code>--chunk</code> 依次换成 1、2、5、11，无论怎么切块，输出都应该和完整前向严丝合缝。第二，打开 <code>incremental()</code>，把 <code>positions = np.arange(start, end)</code> 故意改成每块从 0 开始，看看漏掉 RoPE 绝对位置后误差怎么炸开（脚本里已经给错误 mask 写了一条反向断言，你可以照着给错误 RoPE 也补一条）。第三，把 <code>qh</code> 从 4 改成 8、保持 <code>kh=2</code>，确认 query 头数翻倍时 KV cache 的元素数纹丝不动。把这些数值细节摸透之后，就可以接着看 <a href="/posts/paged-attention/">PagedAttention</a>，看看推理引擎怎么把同一段逻辑历史塞进不连续的物理页里。</p>
     </section>
 
     <section id="references"><h2>参考与延伸阅读</h2><ul>
@@ -423,7 +420,7 @@ wrong mask detected: PASS
   ['mask-prefix','mask-chunk','mask-wrong'].forEach(id=>document.getElementById(id).addEventListener('change',()=>maskPlayer.refresh()));
 })();
 </script>
-<script src="/assets/post-links.js?v=4bc4201f8026"></script>
+<script src="/assets/post-links.js?v=31e98915d9fb"></script>
 <script src="/assets/posts.js?v=187e642e65a0"></script>
 <script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body>

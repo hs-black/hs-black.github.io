@@ -52,51 +52,52 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>Sparse attention：只看需要的历史</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>上下文增长到十万 token 时，一次 decode 会为每个新 query 扫描很长的 K/V 历史。许多任务只依赖其中一小部分：最近的句子、文档开头的规则，或者与当前问题相关的几个片段。Sparse attention 为每个 query 指定一个读取集合，把计算和访存集中在这些位置。</p>
-<p>真正需要设计的是三个环节：怎样确定集合，怎样保持集合内计算正确，以及怎样让 GPU 实际跳过其余数据。集合选得准确、索引组织得高效，才会同时带来质量和速度收益。</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>上下文拉到十万 token 时，decode 每生成一个新 token，标准 attention 都得把整段历史 K/V 从显存扫一遍。但对当前这一步来说，真正有用的往往只是很小一块：刚写过的几句话、开头的系统规则，再加上文档里和问题直接相关的几个片段。Sparse attention 的思路很直接——为每个 query 划出一个需要读取的位置集合，把计算和访存集中到这些位置上。</p>
+<p>真要把它做对、跑快，得过三道关：<strong>选哪些位置</strong>、<strong>选完之后怎么把结果算对</strong>，以及<strong>怎么让 GPU 真正跳过没选中的数据</strong>。前两步决定精度掉不掉，第三步决定加速能不能落到实处。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#definition">选定集合以后，重新计算概率</a></li><li><a href="#window">固定窗口的成本可以精确计算</a></li><li><a href="#selection">动态选择怎样保持因果性</a></li><li><a href="#error">从保留质量推导一个误差尺度</a></li><li><a href="#blocks">稀疏索引怎样变成高效访存</a></li><li><a href="#engineering">稀疏之后更慢，怎样拆开问题</a></li><li><a href="#exercises">计算与排错练习</a></li><li><a href="#lab">用 dense mask 校验 sparse gather</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
 <h2 id="definition">选定集合以后，重新计算概率</h2>
-<p>对第 \(i\) 个 query，允许读取的 key 集合记作 \(\htmlData{symbol=selected}{\mathcal S_i}\)。集合必须满足因果约束，并包含至少一个有效位置。缩放点积、softmax 和输出分别为：</p>
+<p>对第 \(i\) 个 query，允许读取的 key 位置集合记作 \(\htmlData{symbol=selected}{\mathcal S_i}\)。它只能包含当前及以前的位置（满足因果约束），并且至少保留一个有效位置，否则 softmax 分母为零。在这个子集上，缩放点积、归一化和加权输出分别是：</p>
 $$s_{ij}=\frac{q_i^\top k_j}{\sqrt d},\qquad a_{ij}=\frac{e^{s_{ij}}}{\sum_{k\in\mathcal S_i}e^{s_{ik}}},\qquad y_i=\sum_{j\in\mathcal S_i}a_{ij}v_j.$$
-<p>这里 \(d\) 是 query/key 的向量维度。分母只包含选中位置，所以改变集合也会改变每个保留位置的权重。这个定义直接给出正确性参考：用相同集合构造 dense mask，再比较 sparse gather 的输出。</p>
-<figure class="article-figure" id="selection-demo"><h3>选择集合以后，权重如何变化</h3><p>三个位置的分数固定为 [0, ln 2, ln 3]，value 为 [2,4,8]。勾选表示纳入 attention。</p><div class="diagram-row"><label><input type="checkbox" data-select="0" checked>位置 0</label><label><input type="checkbox" data-select="1" checked>位置 1</label><label><input type="checkbox" data-select="2" checked>位置 2</label></div><div class="figure-bars" id="selected-bars"></div><div class="figure-metric" id="selected-output"></div></figure>
-<p>完整集合给出权重 [1/6,2/6,3/6]，输出 \(17/3\approx5.667\)。保留位置 0、2 后，指数和由 6 变成 4，权重变为 [1/4,3/4]，输出为 6.5。若在完整 softmax 后只清掉中间权重，会得到 4.333；再除以保留权重之和 2/3，才能恢复 6.5。</p>
+<p>其中 \(d\) 是 query/key 的向量维度。注意分母只对 \(\mathcal S_i\) 求和——换句话说，sparse attention 不是把完整 softmax 算完再把其余权重清零，而是在<strong>选出的子集上重新归一化</strong>。这也是最直接的正确性基线：拿同样的 \(\mathcal S_i\) 填成 dense mask 跑一遍，输出必须和 sparse gather 逐元素对齐。</p>
+<figure class="article-figure" id="selection-demo"><h3>选择集合以后，权重如何变化</h3><p>三个位置的分数固定为 \([0, \ln 2, \ln 3]\)（对应的 \(e^s\) 恰好是 \(1, 2, 3\)），value 为 \([2, 4, 8]\)。勾选表示纳入当前集合。</p><div class="diagram-row"><label><input type="checkbox" data-select="0" checked>位置 0</label><label><input type="checkbox" data-select="1" checked>位置 1</label><label><input type="checkbox" data-select="2" checked>位置 2</label></div><div class="figure-bars" id="selected-bars"></div><div class="figure-metric" id="selected-output"></div></figure>
+<p>拿上面的例子手算一遍：全选时权重是 \([1/6, 2/6, 3/6]\)，输出 \(17/3\approx5.667\)。如果去掉位置 1、只留位置 0 和 2，指数和从 6 降到 4，权重重算为 \([1/4, 3/4]\)，输出变成 6.5。要是偷懒在完整 softmax 之后直接把位置 1 的权重置零，算出来只有 4.333——漏掉了重归一化，必须再除以剩余权重之和 \(2/3\) 才能回到 6.5。</p>
 <h2 id="window">固定窗口的成本可以精确计算</h2>
-<p>包含当前 token 的因果窗口宽度记作 \(\htmlData{symbol=window}{w}\)。位置 \(i\) 读取从 \(\max(0,i-w+1)\) 到 \(i\) 的 key。前几行逐渐填满窗口，之后每行只读取 \(w\) 个位置。长度 \(n\ge w\) 时，总 query-key 配对数为：</p>
-$$\sum_{i=1}^{n}\min(i,w)=nw-\frac{w(w-1)}2.$$
-<figure class="article-figure" id="window-demo"><h3>沿着因果窗口逐行计算</h3><p>行是 query 位置，列是 key 位置。紫色格子属于窗口，细框指出当前计算行；被遮住的位置保持灰色。</p><div class="matrix-grid" id="window-grid"></div><div class="figure-metric" id="window-count"></div></figure>
-<p>当 \(n=4096,w=256\)，配对数为 1,015,936；完整因果 attention 为 \(4096\times4097/2=8,390,656\)，约减少 8.26 倍。每个配对要做 QK 点积和对 V 的加权累积，常见同维度情形约需 \(4d\) FLOPs，因此可以把配对数进一步换成计算量。</p>
-<p>多层窗口让信息逐层向后传播。若每层的窗口均为 \(w\)，堆叠 \(L\) 层后，一个位置最多间接受到前方 \(L(w-1)\) 个位置的影响。这条路径经过层间变换；需要直接提取远处原始细节的任务，可以额外保留全局位置或采用内容选择。</p>
+<p>最简单的稀疏模式是固定宽度的滑动窗口。设包含当前 token 在内的窗口宽度为 \(\htmlData{symbol=window}{w}\)，第 \(i\) 个位置（从 0 计）只读取 \([\max(0, i-w+1),\, i]\) 这一段 key。序列开头前 \(w-1\) 行还没填满窗口，之后每行都固定看 \(w\) 个位置。当序列长度 \(n\ge w\) 时，总的 query-key 配对数是：</p>
+$$\sum_{t=1}^{n}\min(t,w)=\frac{w(w+1)}{2}+(n-w)w=nw-\frac{w(w-1)}{2}.$$
+<figure class="article-figure" id="window-demo"><h3>沿着因果窗口逐行计算</h3><p>行是 query 位置，列是 key 位置。紫色格子落在窗口内，细框标出当前计算行，灰色位置被遮蔽。</p><div class="matrix-grid" id="window-grid"></div><div class="figure-metric" id="window-count"></div></figure>
+<p>代一组常见尺寸感受一下：当 \(n=4096,\,w=256\) 时，窗口配对数是 1,015,936，而完整因果 attention 是 \(4096\times4097/2=8,390,656\)，省了约 8.26 倍。在 Q、K、V 同为 \(d\) 维的常见情形下，每一对要做一次 QK 点积（\(2d\) FLOPs）和一次 V 的加权累加（\(2d\) FLOPs），合起来约 \(4d\) FLOPs，所以配对数降几倍，核心计算量就跟着降几倍。</p>
+<p>滑窗单看一层视野很窄，但堆叠多层后信息会逐层接力往后传：每层窗口宽 \(w\)，经过 \(L\) 层，当前位置最多能间接看到前方 \(L(w-1)\) 个 token。不过这条路径每跨一层都要经过一次非线性变换，远处的原始细节难免被冲淡。碰到需要从几万 token 外直接捞出精确事实的任务，单靠滑窗扛不住，得额外留几个全局位置（比如开头和锚点），或者干脆按内容动态挑历史。</p>
 <h2 id="selection">动态选择怎样保持因果性</h2>
-<p>内容选择器用轻量分数从历史中选出 top-k 位置，主 attention 再读取这些位置的完整 K/V。选择器可以使用低维索引、分块摘要或者已训练的相关性打分。它处理的表示越小，越有机会把选择开销控制在节省的读取时间之内。</p>
+<p>动态内容选择的思路很像数据库建索引：先用一个便宜的打分器（低维投影、分块摘要，或者专门训出来的轻量打分头）扫一遍历史、挑出 top-\(k\) 个候选，主 attention 再按图索骥去读这些位置的完整 K/V。打分器用的向量越薄，选人的开销就越容易被省下来的大块访存盖过去。训练时通常会一边让打分器拟合主 attention 的重要位置，一边硬性保留局部滑窗兜底。</p>
 <pre><code>valid = key_positions &lt;= query_position
 scores = where(valid, index_scores, -inf)
 chosen = topk(scores, k=min(k, valid.sum()))
 chosen = sorted(unique(chosen + local_positions))
 output = attention(q, K[chosen], V[chosen])</code></pre>
-<p>先执行因果过滤，才能让 top-k 的名额全部用于有效历史。局部窗口与远程位置合并后需要去重：重复索引会让同一个 value 在 softmax 中获得多份指数质量。带 padding 的 batch 还要把无效 key 排除在选择器和最终 attention 之外。</p>
-<p>选择质量可以用“保留了多少完整 attention 的概率质量”辅助分析。若目标权重为 [0.80,0.15,0.05]，保留前两项得到质量 0.95；保留后两项只得到 0.20。遗漏位置的 value 与已保留位置相差越大，输出变化通常越明显。训练选择器时，可以让索引分数学习主 attention 的重要位置，同时保留局部访问作为稳定的基础路径。</p>
+<p>这五行代码里藏着三个容易踩的坑。第一，<strong>因果屏蔽必须在 top-\(k\) 之前做</strong>——如果先取 top-\(k\) 再删掉未来位置，高分的未来 token 会白白占掉名额，把原本该选中的历史挤出去。第二，局部窗口和远程位置合并后一定要<strong>去重</strong>：同一个下标出现两次，等于在 softmax 里给它塞了两份 \(e^{s_{ij}}\)，权重会被凭空放大。第三，遇到带 padding 的 batch，无效 key 在选择器和主 attention 里都得彻底屏蔽掉。</p>
+<p>怎么判断选择器挑得准不准？光数「命中了几个位置」太粗糙，更直接的指标是它<strong>保住了多少完整 attention 的概率质量</strong>。比如目标权重是 \([0.80, 0.15, 0.05]\)，挑中前两个就能留住 95% 的概率质量，挑后两个却只剩 20%。不过光看概率质量还不够：如果漏掉的位置权重很小，但它的 value 和其他位置差得很远，输出一样会被拽偏。顺着这个直觉，下面直接推出一个误差上界。</p>
 <h2 id="error">从保留质量推导一个误差尺度</h2>
-<p>设完整 attention 对被保留集合的总概率为 \(p\)，保留位置按自己的概率重新归一化后的输出为 \(y_{keep}\)，其余位置的条件加权平均为 \(y_{drop}\)。完整输出可以拆成 \(y=p\,y_{keep}+(1-p)y_{drop}\)。因此稀疏输出的偏差为 \((1-p)(y_{keep}-y_{drop})\)。</p>
-<p>若所有 value 的范数都不超过 \(V_{max}\)，两份条件平均的距离最多为 \(2V_{max}\)，于是有 \(\|y-y_{keep}\|\le2(1-p)V_{max}\)。这条界解释了为何“保留几个位置”不足以描述质量：保留的概率质量越多、被丢弃内容与保留内容越接近，偏差越小。它也为选择器训练提供了比纯粹命中率更接近输出的观察量。</p>
-<p>具体例子中，完整权重 [0.8,0.15,0.05] 配 values [1,1,100]，前两个位置已经保留 95% 的概率质量。完整输出仍为 5.95，稀疏输出为 1，差距 4.95，来自最后一个 value 的大幅度。评估选择器时，把概率质量与 value 范围一起记录，能解释这类少量遗漏却有显著输出影响的情况。</p>
+<p>设完整 attention 分给保留集合 \(\mathcal S_i\) 的总概率为 \(p\)。把完整输出按「保留」和「丢弃」两拨拆开，每一拨各自归一化成条件加权平均，记作 \(y_{\text{keep}}\)（也就是稀疏输出本身）和 \(y_{\text{drop}}\)，就有：</p>
+$$y = p\,y_{\text{keep}} + (1 - p)\,y_{\text{drop}} \quad\Longrightarrow\quad y - y_{\text{keep}} = (1 - p)\,(y_{\text{drop}} - y_{\text{keep}}).$$
+<p>式子把误差拆成了两半：丢掉的概率质量 \(1-p\)，以及<strong>被丢内容与保留内容的差距</strong>。如果所有 value 的范数都不超过 \(V_{\max}\)，两份条件平均之间的距离最多为 \(2V_{\max}\)，于是立刻得到：</p>
+$$\|y - y_{\text{keep}}\| \le 2(1 - p)\,V_{\max}.$$
+<p>别小看右边这个 \(V_{\max}\)。看一个反例：完整权重 \([0.80, 0.15, 0.05]\)，但对应的 value 是 \([1, 1, 100]\)。只留前两个位置，表面上看保住了 95% 的概率质量，可完整输出是 5.95，稀疏输出只有 1，差距高达 4.95——全栽在最后那个幅值极大的离群 value 上。所以要是遇到「概率质量留得很高、输出却飘了」的情况，多半是漏掉了高范数 value，光看命中率或概率质量是查不出来的。</p>
 <h2 id="blocks">稀疏索引怎样变成高效访存</h2>
-<p>GPU 以成块数据执行矩阵运算。假设每块 4 个 token，选中的位置是 1、5、9，它们落在三个不同块中，kernel 可能要读取 12 个位置，块内利用率只有 \(3/12=25\%\)。把选择预算写成 token 数之后，还要统计实际访问块数与边界块数量。</p>
-<p>对每个 query tile，可以记录块数和块编号数组。完整可见块直接执行整块计算；跨过窗口、因果或文档边界的部分块，在块内应用精确 mask。先把每块的可见性正确分类，才能安全地省去完整块上的逐元素判断。</p>
-<p>在 FlexAttention 中，<code>score_mod</code> 适合修改分数，<code>mask_mod</code> 描述可见性，再由 <code>create_block_mask</code> 构造块稀疏结构。固定窗口的 block mask 可以缓存；文档边界每个 batch 才变化时，可在该 batch 开始处构造一次，供各层复用。缓存键需要包含形状、设备、窗口和文档边界等决定 mask 的条件。</p>
+<p>算法层面挑出了稀疏下标，不等于 GPU 就能少干活。Tensor Core 按块（tile）吃数据，哪怕一个块里只选中了 1 个 token，kernel 也往往得把整块搬进片上内存。假设每块 4 个 token，你挑中的下标是 1、5、9，它们刚好散落在三个不同块里，kernel 实际还是得读 12 个位置，块内有效利用率只有 \(3/12=25\%\)。所以稀疏预算最终得按<strong>访问多少块</strong>来算，不能只看选了多少 token——落得太碎的 token 级稀疏，搬运量几乎和稠密拉不开差距。</p>
+<p>落到 kernel 实现上，常见做法是按 query tile 维护两类块索引：整块都在窗口和因果边界之内的<strong>完整可见块</strong>，进计算循环后直接整块跑矩阵乘，连逐元素 mask 判断都省了；跨过窗口、因果线或文档边界的<strong>部分可见块</strong>，才在片上施加精确 mask。把「整块跳过」「整块直算」「边界细算」切开，稀疏带来的计算和带宽红利才吃得满。</p>
+<p>PyTorch 的 FlexAttention 就是这套思路的现成抽象：<code>score_mod</code> 负责改写分数，<code>mask_mod</code> 描述哪些位置可见，再由 <code>create_block_mask</code> 提前把整张矩阵整理成块稀疏索引。构造 block mask 本身有开销，能复用就尽量复用：固定滑窗的 mask 直接缓存；文档拼接边界随 batch 变化，就在每个 batch 开头建一次，同一轮里各层共享。缓存键记得把形状、设备、窗口宽度和文档边界这些决定 mask 形态的条件都包进去。</p>
 <h2 id="engineering">稀疏之后更慢，怎样拆开问题</h2>
-<p>先把一次调用分成 mask/索引构造、选择与 gather、attention kernel 三段，分别记录时间。一个示例是：完整 attention 用时 2.0 ms，稀疏选择 0.35 ms、gather 0.25 ms、计算 0.50 ms，总计 1.10 ms。若其余网络层还需 6 ms，端到端从 8.0 ms 降到 7.1 ms，加速约为 1.13 倍。</p>
-<p>如果稳定运行的 kernel 很快而总调用很慢，检查是否每层都重建 block mask、每轮触发编译，或为短序列支付固定选择开销。用预先准备好的 mask 单独计时，再把构建成本加回端到端路径。随后固定真实长度与稀疏模式比较 tile 配置，关注实际处理的完整块、部分块和有效 token 比例。</p>
-<p>当输出只在边界出错，构造长度略大于块大小的测试，例如 17 个位置配 16 大小的块。改变被遮蔽位置的 K/V 为很大的随机数，有效输出应保持一致。再加入非方形 query/key 长度、短请求 padding、多个文档和重复选择索引。这样的测试能直接区分索引错误、因果泄漏和归一化错误。</p>
-<p>读取稀疏与缓存回收需要分别设计：当前 query 未选中的历史，未来 query 仍可能需要。若要释放 KV，必须有明确的窗口淘汰、合并或压缩规则。可以将本篇的访问集合与 <a href="/posts/kv-cache-compression/">KV cache 压缩</a>的存储预算结合，分别记录每步读取字节和常驻字节。</p>
-<p>批量请求还会带来负载不均。一个 query 选择 2 个块，另一个选择 20 个块，若它们被绑定在相同工作组里，较长路径可能决定完成时间。按实际块数分桶、拆分过长行或采用合适的 kernel 调度，都在解决这个问题；它们也可能增加索引整理与启动成本。测量时保留“每行访问块数”的分布，比只报告平均稀疏率更容易解释尾部延迟。</p>
-<p>最后区分两种成本随长度的增长：低维索引器若扫描全部历史，它的工作仍按历史长度增长；主 attention 则按选中块数增长。当历史继续变长，瓶颈可能从大向量读取转到索引评分或 top-k。逐段画出延迟随长度变化的曲线，能看清这次稀疏设计在哪个阶段兑现了节省。</p>
+<p><strong>先分三段打点，再算端到端账。</strong>上了稀疏反而没变快，先别急着改 kernel，把一次调用拆成三段计时：mask/索引构造、选择与 gather、attention kernel 本体。算一笔具体的账：假如稠密 attention 用时 2.0 ms，换成稀疏后选择花 0.35 ms、gather 花 0.25 ms、计算降到 0.50 ms，attention 本身确实压到了 1.10 ms；但如果 FFN 和通信等其余层还要占 6.0 ms，整步只是从 8.0 ms 降到 7.1 ms，端到端加速约 1.13 倍。要是核心 kernel 跑得很快、总调用却很慢，常见元凶就那几个：每层都在重建 block mask、动态形状每轮触发重编译，或者序列本来就很短，白付了固定选择开销。拿预构建好的 mask 单独测 kernel，再和端到端耗时对照，时间漏在哪一眼就能看清。</p>
+<p><strong>把边界和因果 bug 逼出来。</strong>精度只在特定长度出错时，专门造「刚好卡在块边界外」的短用例最管用——比如块大小 16，就测长度 17。然后把所有被遮蔽位置的 K、V 全改成很大的随机数（或者直接填 <code>NaN</code>）：只要有效位置的输出动了一点点，就说明存在因果泄漏或边界 mask 漏网。再把非方形 Q/K 长度、带 padding 的短请求、多文档拼接和重复选择索引逐个叠上去跑，索引越界、因果泄漏和归一化错误基本藏不住。</p>
+<p><strong>读得少不等于存得少。</strong>计算稀疏和显存回收是两回事：当前 query 没选中的历史，后面的 query 说不定还要用，所以单纯做动态选择并不会缩小 KV cache。想真的省下常驻显存，必须配合明确的窗口淘汰、合并或压缩规则（见 <a href="/posts/kv-cache-compression/">KV cache 压缩</a>），把「每步读取字节」和「显存常驻字节」当成两笔账分开算。</p>
+<p><strong>批量推理下的负载不均。</strong>放到 batch 里，动态稀疏还会引出长尾问题：同一个线程块或调度组里，一条序列只选了 2 个块，旁边那条选了 20 个块，整组都得干等最慢的那条跑完。按访问块数分桶、把超长行拆开并行，都能压平尾部，但代价是额外的索引重排和 kernel 启动开销。排查这类尾部延迟时，别只看平均稀疏率，把「每行实际访问块数」的分布打出来才看得到真瓶颈。</p>
+<p><strong>序列继续拉长后，瓶颈会转移。</strong>最后要盯住两段开销随长度的增长规律：如果前面的低维打分器依然要扫完整段历史，它的工作量还是跟着历史长度增长，而主 attention 只跟选中块数走。上下文足够长以后，主 attention 反倒不再是大头，瓶颈会转到索引打分和 top-\(k\) 排序本身——到了那个阶段，继续压主 attention 的 \(k\) 已经救不了场，得回头压缩或分块索引器。</p>
 <h2 id="exercises">计算与排错练习</h2>
-<div class="article-exercise"><h3>1. 窗口节省多少配对</h3><p>长度 8，包含自己的窗口宽 3。求 sparse 与 full causal 配对数。</p><details><summary>展开解答</summary><p>Sparse 为 8×3−3×2/2=21，full 为 8×9/2=36，减少 15 对，约 41.7%。每行读取数依次为 1、2、3、3、3、3、3、3。</p></details></div>
-<div class="article-exercise"><h3>2. 理论选择数与物理读取</h3><p>1024 个历史 token，每块 16 个，选择 32 个 token，恰好落在 24 个不同块中。实际覆盖多少 token？相比全读节省多少？</p><details><summary>展开解答</summary><p>读取覆盖 24×16=384 个位置，块内有效比例为 32/384≈8.33%。读取量约降为全历史的 37.5%，节省 62.5%。这些数字还需要加上索引和边界计算成本。</p></details></div>
-<div class="article-exercise"><h3>3. 未来候选怎样挤掉历史</h3><p>Query 在位置 2，索引分数 [1,2,3,100]，top-k=2。先取 top-k 再删未来位置有什么结果？正确集合是什么？</p><details><summary>展开解答</summary><p>先选得到 {3,2}，过滤后只剩 {2}，浪费了一个名额。先遮住位置 3，再 top-k 得到 {2,1}，两项都属于有效历史。</p></details></div>
+<div class="article-exercise"><h3>1. 窗口节省多少配对</h3><p>长度 8，包含自己的窗口宽 3。求 sparse 与 full causal 配对数。</p><details><summary>展开解答</summary><p>Sparse 为 \(8\times 3 - 3\times 2/2 = 21\)，full 为 \(8\times 9/2 = 36\)，减少 15 对，约 41.7%。每行读取数依次为 1、2、3、3、3、3、3、3。</p></details></div>
+<div class="article-exercise"><h3>2. 理论选择数与物理读取</h3><p>1024 个历史 token，每块 16 个，选择 32 个 token，恰好落在 24 个不同块中。实际覆盖多少 token？相比全读节省多少？</p><details><summary>展开解答</summary><p>实际搬进来的位置是 \(24\times 16 = 384\) 个，块内有效比例只有 \(32/384 \approx 8.33\%\)。虽然只挑了 \(3.125\%\) 的 token，物理读取量仍占全历史的 \(37.5\%\)（省了 \(62.5\%\)），远没有按 token 数算出来的那么乐观。</p></details></div>
+<div class="article-exercise"><h3>3. 未来候选怎样挤掉历史</h3><p>Query 在位置 2，索引分数 \([1, 2, 3, 100]\)，top-\(k=2\)。先取 top-\(k\) 再删未来位置有什么结果？正确集合是什么？</p><details><summary>展开解答</summary><p>先选会拿到 \(\{3, 2\}\)，滤掉未来位置 3 后只剩 \(\{2\}\)，白白浪费了一个名额。先屏蔽位置 3 再做 top-2 才能得到 \(\{2, 1\}\)，两个名额都落在有效历史里。</p></details></div>
 <h2 id="lab">用 dense mask 校验 sparse gather</h2>
-<p><a href="/posts/sparse-attention/lab.py" download>下载实验</a>后运行 <code>python3 lab.py --seed 7</code>（依赖 NumPy）。实验比较稀疏 gather 与相同 mask 的 dense 计算，并验证窗口配对数、块利用率和稀疏 softmax 数值例子。把窗口和块大小改成不能整除序列长度的数，检查最后一块；再加入重复索引，先预测它会怎样改变权重。</p>
+<p><a href="/posts/sparse-attention/lab.py" download>下载实验脚本</a>后运行 <code>python3 lab.py --seed 7</code>（依赖 NumPy）。脚本会把 sparse gather 与相同 mask 的 dense 计算逐元素对齐，并验证未来扰动测试、窗口配对数、块利用率和前面手算的稀疏 softmax 例子。跑通后建议自己改两处试试：把窗口和块大小换成不能整除序列长度的数，检查末尾残块；再故意往选中索引里塞一个重复下标，先预测权重会怎么偏，再跑代码印证。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2004.05150">Longformer</a>：局部与全局稀疏访问。</li><li><a href="https://pytorch.org/blog/flexattention/">FlexAttention 技术说明</a>：BlockMask、边界块及 mask 缓存。</li><li><a href="https://github.com/pytorch/pytorch/issues/149767">PyTorch #149767</a>：FlexAttention 性能比较与复现条件。</li><li><a href="/posts/flash-attention/">FlashAttention</a>：选定可见集合后如何高效计算 softmax。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
@@ -111,5 +112,5 @@ output = attention(q, K[chosen], V[chosen])</code></pre>
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

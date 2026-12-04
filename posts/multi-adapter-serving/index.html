@@ -21,36 +21,36 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>多 Adapter 推理服务</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="systems"></nav><article class="prose">
-<p>同一轮推理里，四条请求分别使用 B、A、C、A 三个 adapter。它们共享底座模型，却要求不同的任务行为。给每个 adapter 单独启动一个模型副本会重复保存底座，也会把本来可以合并的矩阵乘法拆小。多 Adapter 服务把公共计算合起来，再按请求身份补上各自的低秩增量。</p>
-<p>服务端需要同时管理两种共享：所有请求共享底座权重，同一 adapter 的请求共享增量权重。每条请求的缓存、行位置和版本则要跟随自身生命周期。算子速度、显存准入与缓存身份因此连成了同一个问题。</p>
+<p>同一轮推理里，四条请求分别挂着 B、A、C、A 三个 LoRA adapter——底座模型完全相同，只是各自套了一层轻量的任务微调。要是为每个 adapter 单独起一套模型副本，不仅显存里要重复存好几份巨大的底座权重，原本能拼成一个大 batch 的矩阵乘法也会被打散。多 Adapter 服务的思路正好反过来：<strong>把所有请求的底座前向合在一起算，再按各自的 adapter 身份补上对应的低秩增量</strong>。</p>
+<p>听起来只是多了一次分支计算，但放到线上服务里，事情很快会连锁起来：所有请求共用一份底座，用同一个 adapter 的请求共用一份增量权重，而每条请求的 KV cache、行顺序和版本号又必须彼此隔离。算子怎么分组、显存怎么准入和淘汰、prefix cache 怎么避免串味，最后全缠在同一张账本上。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#compute">共享底座，分组计算增量</a></li><li><a href="#rank">异构 rank 的代价</a></li><li><a href="#residency">驻留、预留与 GPU 生命周期</a></li><li><a href="#cache">版本与缓存身份</a></li><li><a href="#distributed">多卡与服务配置</a></li><li><a href="#diagnosis">测量和排错</a></li><li><a href="#exercises">练习与实验</a></li></ol></nav>
 <h2 id="compute">1. 共享底座，分组计算增量</h2>
-<p>第 i 个输入行使用 adapter a，前向为</p>
-$$Y_i=X_iW^\top+s_a(X_iA_a^\top)B_a^\top.$$
-<p>这里 \(X\in\mathbb R^{N\times d_i}\)，N 是本轮 token 行数；W 的形状为 \([d_o,d_i]\)。adapter a 的 \(A_a,B_a\) 分别是 \([r_a,d_i]\)、\([d_o,r_a]\)，\(s_a\) 是缩放系数。decode 通常每请求贡献一行，prefill 则可贡献许多行。</p>
-<p>先对整批 X 计算一次 \(XW^\top\)，再把属于同一 adapter 的行取出来，完成两次低秩乘法。分组时保存原 row_id，最后把增量散回同一行。底座输出与 adapter 输出只有在行身份对齐后才能相加。</p>
-<figure class="training-figure" id="adapter-group"><h3>分组后把每个增量送回自己的请求</h3><p>原始行顺序为 B₀、A₁、C₂、A₃。分组乘法按 A、B、C 处理，结果按原行号写回。</p><div class="training-cells" id="group-rows"></div><div class="training-result" id="group-state"></div></figure>
+<p>假设这一轮进来的输入矩阵是 \(X \in \mathbb{R}^{N \times d_i}\)，一共有 \(N\) 个 token 行（decode 阶段通常每条请求只贡献一行，prefill 则可能贡献几百上千行）。如果第 \(i\) 行用的是 adapter \(a\)，它在一个线性层里的前向就是底座投影加上低秩增量：</p>
+$$Y_i = X_i W^\top + s_a \bigl(X_i A_a^\top\bigr) B_a^\top.$$
+<p>其中底座权重 \(W\) 的形状是 \([d_o, d_i]\)，adapter \(a\) 的两块低秩矩阵 \(A_a, B_a\) 分别是 \([r_a, d_i]\) 和 \([d_o, r_a]\)，\(s_a\) 是 LoRA 缩放系数（通常为 \(\alpha_a / r_a\)）。注意括号的结合顺序：永远是先把输入压到 \(r_a\) 维再升回 \(d_o\) 维，而不是把 \(B_a A_a\) 乘成一个完整的 \(d_o \times d_i\) 矩阵——不然每个请求都得读一份底座大小的权重，低秩的优势就全没了。</p>
+<p>放到整批计算里，第一步是把所有 \(N\) 行直接喂给底座，做一次大 GEMM 得到 \(XW^\top\)；第二步再按 adapter 把属于同一家的行挑出来，各自做完两次小矩阵乘。关键在于挑行（gather）时必须记下原来的 <code>row_id</code>，算完增量后再按原行号散回（scatter）到对应的底座输出上，否则不同请求的增量就会加错人。</p>
+<figure class="training-figure" id="adapter-group"><h3>分组后把每个增量送回自己的请求</h3><p>原始 batch 里的行顺序是 B₀、A₁、C₂、A₃。计算时按 A、B、C 分组各自做低秩乘，最后再按原行号写回。</p><div class="training-cells" id="group-rows"></div><div class="training-result" id="group-state"></div></figure>
 <pre><code>y = x @ W.T
 for identity in unique(adapter_ids):
     rows = where(adapter_ids == identity)
     A, B, scale = adapters[identity]
     z = x[rows] @ A.T
     y[rows] += scale * z @ B.T</code></pre>
-<p>这条 CPU 参考路径很适合检验 grouped kernel。把 batch 倒序，输出应按相同方式倒序；把同一请求单独运行，结果应与混合 batch 中的对应行一致。若各组的矩阵乘数值都正确，但请求得到别人的答案，首先检查 gather/scatter 的排列与逆排列。</p>
+<p>上面这几行朴素的 CPU 参考实现，拿来给 GPU 上的 grouped kernel 做正确性回归非常顺手：把同一个 batch 倒序喂进去，输出应该严格跟着倒序；把任意一条请求拎出来单独跑，结果应该和它在混合 batch 里的对应行一致。写底层算子时，如果单组矩阵乘明明没错、混合跑却串了答案，八成是 gather/scatter 的索引映射或逆排列写反了。</p>
 <h2 id="rank">2. 异构 rank 付出了什么代价</h2>
-<p>令 \(n_a\) 为 adapter a 本轮负责的行数，\(r_a\) 为它的 rank。增量分支的有效运算量约为</p>
-$$\mathrm{FLOPs}_{adapter}=2(d_i+d_o)\sum_a n_ar_a.$$
-<p>四行 rank=[16,4,8,4]，输入输出宽度均为 4096，rank 总和是 32，因而需要 524,288 FLOPs。若所有行都补齐到 rank 16，rank 槽总数变成 64，运算量翻倍。低 rank 请求占比高时，这个 padding 开销会明显影响算子选择。</p>
-<p>rank 分桶减少无效工作，却会增加组数和调用次数。Prefill 中每个 adapter 常有较多行，适合 grouped GEMM；decode 中每组可能只有一两行，启动、索引和访存成本更突出。应该同时记录每轮不同 adapter 数、每组行数和 rank 分布，按真实形状比较 kernel。</p>
-<p>在相同底座下，单个热 adapter 的吞吐提供计算基线；多个热 adapter 混合可以隔离分组开销；超过驻留容量的交替流量则会触发换入。把三者混在一次平均值里，很难判断新增时延来自哪里。</p>
-<p>分组还有一个排队维度。某个热 adapter 每毫秒收到数十条请求，很容易凑到高效的 GEMM；冷 adapter 的一条请求可能一直等不到同伴。调度时可以同时设置最大组大小与等待截止时间，组内优先级再考虑请求年龄。实验中保持总 token 量相同，改变 adapter 的流量倾斜度，分别记录组大小分布、GPU 时间与各组的 P99 TTFT。这样可以找到增加 batch 复用与等待延迟之间的可接受范围。</p>
+<p>线上业务很少所有 LoRA 都用同一个 rank：简单分类任务用 rank 4 就够了，复杂代码生成可能要 rank 16 甚至 64。记 adapter \(a\) 在本轮里负责的行数为 \(n_a\)、秩为 \(r_a\)，一次投影先算 \(X_i A_a^\top\)（每行 \(2 d_i r_a\) 次浮点运算），再把 \(r_a\) 维中间结果乘上 \(B_a^\top\)（每行 \(2 r_a d_o\) 次），整个增量分支的有效运算量是</p>
+$$\mathrm{FLOPs}_{\mathrm{adapter}} = 2(d_i + d_o)\sum_a n_a r_a.$$
+<p>拿一个具体例子算账：四行的 rank 分别是 \([16, 4, 8, 4]\)，输入输出宽度 \(d_i = d_o = 4096\)。实际有效的 rank 槽一共 \(16+4+8+4=32\) 个，只需要 \(524{,}288\) FLOPs。如果算子为了统一形状，把所有行都补零对齐到最大 rank 16，总槽位立刻翻倍到 64，运算量涨到 \(1{,}048{,}576\) FLOPs——一半算力全打在补出来的零上。只要线上小 rank 请求占大头，粗暴 padding 的浪费就非常刺眼。</p>
+<p>按 rank 分桶当然能省掉这些无效计算，但代价是把 batch 切得更碎、增加了分组数和 kernel 调用开销。这件事在 prefill 和 decode 两个阶段体感完全不同：prefill 里单个 adapter 往往带着几百上千个 token 行，用 grouped GEMM 很容易把固定开销摊薄；到了 decode，每个 adapter 可能只剩一两行，kernel 启动、索引寻址和把 \(A_a, B_a\) 从显存读进来的带宽成本立刻成了主角。所以选算子不能只看理论 FLOPs，得盯着线上真实的每轮 adapter 数、每组行数和 rank 分布来测。</p>
+<p>压测时也别把所有场景混成一个平均吞吐。在同一个底座下，至少要把三种流量拆开跑：只跑单个热 adapter，量出纯计算基线；把多个常驻的热 adapter 混在一起，单独隔离出分组和异构 rank 的开销；再让活跃 adapter 数量超过显存驻留上限，逼出换入换出，量清搬运权重的代价。混成一张均值表，时延一飙高根本看不出是算子慢了还是 PCIe 堵了。</p>
+<p>除了算子形状，分组还会反过来影响排队。热门 adapter 每毫秒能攒出几十条请求，天然凑得出高效的 GEMM；冷门 adapter 孤零零来了一条请求，如果调度器硬等它“凑齐同伴”，首字延迟就会无限拉长。工程上通常会同时卡死<strong>最大组大小</strong>和<strong>最长等待时间</strong>，组内再按请求等待时长提权，防止冷请求为了迁就热请求的 batch 效率而饿死。</p>
 <h2 id="residency">3. 准入时预留整笔资源</h2>
-<p>显存预算由底座、驻留 adapter、活动请求 KV、workspace 和预留空间组成。沿用 32 层、每层两个 \(4096\times4096\) 投影、rank 16 的例子，单个 BF16 adapter 占</p>
-$$32\times2\times16\times(4096+4096)\times2\ \mathrm B=16\ \mathrm{MiB}.$$
-<p>一百份就是 1.5625 GiB。更多 adapter 常驻会提高权重命中率，同时减少 KV 可用空间。因此，准入条件要把新权重与当前轮所需 KV 一起计算，后续生成每轮继续做增长检查。</p>
-<figure class="training-figure" id="adapter-budget"><h3>64 MiB 预算中的一次换入</h3><p>预算已扣除底座与 workspace。A=16 MiB 正在使用，B=16 MiB 空闲，已有 KV=12 MiB；新 C 需要 32 MiB 权重和 4 MiB 首轮 KV。</p><div class="training-cells" id="budget-cells"></div><div class="training-result" id="budget-state"></div></figure>
-<p>当前使用 44 MiB，剩余 20 MiB，新需求为 36 MiB。计划阶段选择可淘汰的 B 后，总量恰好回到 64 MiB。若 B 也有活动引用，C 就要排队或进入明确的抢占流程。准入失败应保留旧请求的映射与资源，不能留下只加载了一半的新状态。</p>
-<p>LRU 给可淘汰对象排序；引用计数与 GPU 事件决定对象何时具备淘汰资格。异步执行中，CPU 已经返回并不等于 GPU 完成了读取。权重槽位的最终引用要延续到相应 kernel 的完成事件：</p>
+<p>算完计算账，再看显存账。一张卡上的显存要同时塞下底座权重、常驻的 adapter、活动请求的 KV cache、算子 workspace 以及安全余量。拿一个 32 层、每层给两个 \(4096\times4096\) 投影挂 rank 16 LoRA 的模型来算，单个 BF16 adapter 占用的显存是</p>
+$$32 \times 2 \times 16 \times (4096 + 4096) \times 2\ \mathrm{B} = 16\ \mathrm{MiB}.$$
+<p>一份看起来不大，但一旦服务几百个租户，一百份常驻就是 1.5625 GiB。麻烦在于 adapter 权重和 KV cache 抢的是同一块剩余显存：多留几份 adapter 可以提高权重命中率、少走 PCIe 换入，代价是能并发的 KV 空间变小。所以准入控制不能只看权重装不装得下，必须把<strong>新 adapter 权重</strong>和<strong>本轮所需 KV</strong>打包在一起算账，而且后续每生成一个 token 还得继续检查 KV 增长。</p>
+<figure class="training-figure" id="adapter-budget"><h3>64 MiB 预算中的一次换入</h3><p>假设扣除底座和 workspace 后还剩 64 MiB：A（16 MiB）正在被请求使用，B（16 MiB）已空闲，现有 KV 占 12 MiB；此时新请求 C 需要 32 MiB 权重外加 4 MiB 首轮 KV。</p><div class="training-cells" id="budget-cells"></div><div class="training-result" id="budget-state"></div></figure>
+<p>顺着上面的交互图走一遍：当前已用 44 MiB、只剩 20 MiB，不够 C 要的 36 MiB。准入器不会边删边加载，而是先在计划阶段盘点可淘汰的空闲对象——把 B 腾出来正好凑足 36 MiB，再一次性提交，总量卡在 64 MiB。反过来，如果 B 此刻也有活动引用，凑不够空间，C 就只能老实排队或者走明确的抢占流程。无论如何，<strong>准入失败必须是原子的</strong>：旧请求的映射和资源纹丝不动，绝不能留下一个“权重加载了一半、KV 没分到”的半成品状态。</p>
+<p>说到淘汰，很多人第一反应是写个 LRU，但 GPU 上有一个很容易踩的坑：<strong>LRU 只负责给可淘汰对象排顺序，真正决定一个槽位能不能被覆盖的，是引用计数和 GPU 事件</strong>。因为 CUDA kernel 是异步发射的，CPU 这边 <code>launch</code> 返回了，甚至请求在 Python 里已经标成结束了，GPU 上对应的矩阵乘可能还没读完这块显存。所以槽位的生命周期必须挂在 GPU 事件上：</p>
 <pre><code>slot = reserve(adapter_revision)
 copy_async(host_weights, slot, copy_stream)
 ready.record(copy_stream)
@@ -58,29 +58,40 @@ compute_stream.wait_event(ready)
 launch_adapter_kernel(slot, compute_stream)
 finished.record(compute_stream)
 retire_after(finished, slot)</code></pre>
-<p>请求取消同样经过这条回收路径。复制流完成 ready 后计算才能读取；计算完成 finished 后槽位才可复用。异步拷贝的 host 源也保留到 ready 完成；共享槽位在最后一个活动引用解除、所有在途 GPU 读者完成后才能复用。两个事件分别保护“数据已经就绪”和“旧读者已经离开”。</p>
-<p>换入 16 MiB，在有效链路带宽 16 GiB/s 下，纯传输下界约 0.977 ms。若下一轮需要的 adapter 可提前预测，可以在当前计算期间预取；收益取决于链路与显存带宽是否允许重叠。trace 中应同时观察拷贝、kernel 和等待事件。</p>
+<p>这里靠 <code>ready</code> 和 <code>finished</code> 两个事件把住两道门：<code>ready</code> 保护“数据已经就绪”，在这之前计算流不能读槽位，host 端用来异步拷贝的源缓冲区也不能释放；<code>finished</code> 保护“旧读者已经离开”，即使请求中途被取消、或者槽位被多个请求共享，也必须等到最后一个活动引用解除、且所有在途的 GPU kernel 都越过 <code>finished</code>，这块显存才能复用给别的 adapter。</p>
+<p>从主机内存换入一份 16 MiB 的 adapter，哪怕链路有效带宽有 16 GiB/s，纯传输下界也要约 0.977 ms。如果调度器能提前看到下一轮要跑哪个 adapter，可以在当前轮计算的同时在独立流上异步预取，把这段搬运藏在计算后面；到底有没有藏住，拉出 GPU trace 对照拷贝流、计算流和同步等待事件就能一眼看穿。</p>
 <h2 id="cache">4. 缓存键需要描述实际计算</h2>
-<p>相同文字经过不同 adapter，hidden state 可能不同，后续层的 K、V 也随之改变。即便 adapter 只作用在 Q 或 MLP 上，它仍可能影响更深层的缓存。一个简单例子是 h 从 1 变成 2、K 投影系数为 3，得到的 key 就从 3 变成 6。</p>
-<p>因此，普通 LoRA 服务的前缀身份应包含底座 revision、adapter revision、缩放与组合、token IDs、位置、可见性和其他输入条件。多模态特征、RoPE 配置与隔离范围也会影响可复用边界。将一份 cache 交给另一条请求前，应能重建这份 cache 对应的前向条件。</p>
-<p>有些架构专门设计了更大的复用范围。例如 aLoRA 从指定 invocation 位置开始启用增量，较早的因果前缀仍按底座计算，因此那一段可以复用底座缓存。到达启用位置后，缓存带上 adapter 的计算身份。服务实现可以按这样的明确边界共享状态。</p>
-<p>热更新也依赖不可变版本。逻辑名字 support 从 v3 指向 v4，只改变新请求的解析结果；已运行请求继续绑定 v3。v3 权重保留到最后一个 GPU 引用完成，缓存键继续携带 v3。这样可以在服务中同时观察新旧版本、回滚新请求路由，并保证一个请求的生成过程一致。</p>
+<p>开了 prefix cache 之后，多 Adapter 服务最容易出隐蔽的正确性 bug。很多人会下意识觉得“我的 LoRA 只挂在 Q 或 MLP 上，没动 K、V 投影，所以不同 adapter 可以共用 KV cache”。这其实是错的：只要第 1 层的输出 hidden state 被 adapter 改了一点，传到第 2 层时，哪怕 K、V 权重完全没变，算出来的 K、V 也已经全变了——就像输入 \(h\) 从 1 变成 2，乘上同一个投影系数 3，得到的 key 就从 3 变成了 6。</p>
+<p>所以，普通 LoRA 服务的 prefix cache 键本质上是<strong>整段前向计算条件的指纹</strong>。除了 token IDs，它至少还要把底座 revision、adapter revision、缩放系数与组合方式、位置编码和 RoPE 配置、注意力掩码可见性都编进键里；如果是多模态或多租户场景，还要加上多模态特征和租户隔离边界。只要其中任意一项对不上，算出来的 KV 就不等价，不能直接拿给下一条请求复用。</p>
+<p>当然，也有架构在模型侧特意把复用边界往后推。比如 <strong>aLoRA</strong>（Activated LoRA）只在指定的 invocation 位置之后才打开低秩增量：在那个位置之前，因果前缀完全等价于纯底座前向，所以前半段可以直接复用底座的 prefix cache；越过触发点之后，缓存键再切回带 adapter 身份的命名空间。</p>
+<p>同一套不可变版本（immutable revision）的设计，也顺手解决了线上热更新的问题。把逻辑名称 <code>support</code> 从 <code>v3</code> 切到 <code>v4</code> 时，只需要改新请求的路由解析，已经在跑的请求继续死死绑住 <code>v3</code>：它们的 KV cache 键依然带着 <code>v3</code>，<code>v3</code> 的权重槽位也会一直保留到最后一个在途 GPU kernel 完成才回收。这样一来，单条请求不会在生成到一半时突然“换脑子”，新旧版本也能并行灰度、随时把新流量回滚回 <code>v3</code>。</p>
 <h2 id="distributed">5. 多卡布局和服务配置</h2>
-<p>用列向量记 \(y=Wx+sBAx\)。若 W 按输出维切片，每卡 j 保存 \(W_j,B_j\)，A 与 x 可以复制，本卡得到 \(y_j=W_jx+sB_j(Ax)\)。若 W 按输入维切片，每卡先算 \(u_j=A_jx_j\)，把 r 维中间量归约后再用 B 展开。归约位置必须与底座的输出布局配合，保证增量只加一次。</p>
-<p>Punica 将异构 LoRA 的增量组织成分段计算；S-LoRA 进一步结合 adapter 驻留、统一分页和异构 rank 调度。它们体现了同一个工程原则：高效 kernel 需要可用的权重、足够的 KV 预算和合适的组形状。</p>
-<p>在支持相应底座与 rank 的 vLLM 环境中，可以注册两份已准备好的 adapter：</p>
+<p>在张量并行（TP）下，LoRA 增量的切分要顺着底座权重 \(W\) 的切法走。改用列向量写成 \(y = Wx + sBAx\)，两种常见切分都很直观：</p>
+<ul>
+  <li><strong>\(W\) 按输出维切分（Column Parallel）</strong>：每张卡 \(j\) 存对应的输出分片 \(W_j\) 和 \(B_j\)，复制完整的 \(A\) 和输入 \(x\)，本卡直接算出 \(y_j = W_j x + s B_j(Ax)\)，增量分支不引入额外通信。</li>
+  <li><strong>\(W\) 按输入维切分（Row Parallel）</strong>：每张卡先用本地分片算 \(u_j = A_j x_j\)，再把只有 \(r\) 维的中间向量归约成 \(u = \sum_j u_j\)，最后乘上 \(B\) 展开。这里最容易漏掉的细节是归约顺序：如果底座各卡的部分和 \(W_j x_j\) 还要做一次 All-Reduce 才能得到完整的 \(Wx\)，千万别在归约前让每张卡都往里加一遍 \(sBu\)——否则增量会被重复加上 TP 倍。</li>
+</ul>
+<p>把前面几节串起来，其实就能看懂这个领域两篇代表工作的分工：<strong>Punica</strong> 主要解决算子侧，把异构 LoRA 组织成分段矩阵乘法（SGMV）来跑满 GPU；<strong>S-LoRA</strong> 则往系统侧迈了一大步，把 adapter 驻留池、KV 统一分页内存和异构 rank 批处理拧进了同一个调度器。算子再快，如果显存里没有常驻权重、KV 预算不够、或者 batch 里形状碎成渣，吞吐一样起不来。</p>
+<p>落到现成的推理框架上，比如在 vLLM 里同时挂两份 adapter，核心就是管好这两个上限：</p>
 <pre><code>vllm serve /models/base --enable-lora \
   --lora-modules task-a=/adapters/a task-b=/adapters/b \
   --max-loras 2 --max-lora-rank 16</code></pre>
-<p><code>max_loras</code> 描述单个 batch 中不同 LoRA 的数量，<code>max_lora_rank</code> 描述支持的 rank 上限。32 条使用 A 的请求只涉及一份 adapter；8 条各不相同的请求则涉及八份。启动后先查看 <code>/v1/models</code> 注册名称，再以该名称作为请求的 model 字段，对照单 adapter 的输出。</p>
+<p><code>--max-loras</code> 卡的是<strong>单个 batch 里最多同时出现多少种不同的 LoRA</strong>，而不是并发请求数——32 条全用 A 的请求只算 1 份，8 条各用各的请求就算 8 份；<code>--max-lora-rank</code> 则是预分配给增量槽位的 rank 上限。服务拉起来之后，先调一下 <code>/v1/models</code> 确认注册好的模型名，再用那个名字填进请求的 <code>model</code> 字段，拿它和单独跑单个 adapter 的结果做一遍逐条比对。</p>
 <h2 id="diagnosis">6. 把工程故障拆到可观测的边界</h2>
-<p><strong>只在混合 batch 中出现错误。</strong>固定输入，分别运行单 adapter、同 adapter 多请求、不同 adapter 混合和倒序混合。逐层比较首次差异，重点核对 row_id、rank padding、scale 和 scatter。这个最小矩阵能把输入排列问题与权重加载问题分开。</p>
-<p><strong>开启 prefix cache 后跨任务串答案。</strong>先检查 adapter identity 是否进入缓存键，再比较同一前缀在不同 adapter 下的逐层 KV。对 aLoRA 这样的分段复用方案，验证 invocation 前后的边界。可以用“同 tokens，不同 revision/scale/位置”的测试组逐项确认隔离。</p>
-<p><strong>平均吞吐稳定，冷 adapter 的 TTFT 很高。</strong>记录到达、准入、换入开始、换入完成和首 token 时间，并按 adapter、冷热状态及长度分桶。若时间主要消耗在凑组，给冷组增加等待上限；若主要在加载队列，检查驻留抖动与预取。尾延迟问题需要保留每个租户的分布。</p>
+<p><strong>单跑正常，一进混合 batch 就出错。</strong>固定同一批输入，依次跑四组对照：单 adapter 单请求、同 adapter 多请求、不同 adapter 混合、以及把混合 batch 整体倒序。从第一层开始找首次出现数值分歧的地方，重点盯 <code>row_id</code> 映射、rank padding、<code>scale</code> 系数和 scatter 写回——这四组对照很快就能分清是权重没加载对，还是分组排列写串了。</p>
+<p><strong>开了 prefix cache 之后跨任务串答案。</strong>先翻代码确认 adapter 身份有没有进缓存键，再拿同一段前缀在不同 adapter 下抓逐层 KV 比对；如果用的是 aLoRA 这类分段复用方案，重点查 invocation 触发点前后的切换边界。平时回归测试里最好直接养一组“相同 tokens，但分别改 adapter revision、scale、RoPE 或位置”的用例，逐项验证缓存键确实彼此隔离。</p>
+<p><strong>平均吞吐看着很稳，但冷 adapter 的 TTFT 高得离谱。</strong>把单条请求的生命周期打点拆开——到达、准入、开始换入、换入完成、吐出首字——再按 adapter、冷热状态和输入长度分桶看分布（不能只看全局均值，否则冷租户的尾延迟会被热租户完全淹没）。耗时如果卡在“到达→准入”，通常是调度器为了凑大组把冷请求晾着了，得收紧等待截止时间；如果卡在“换入排队”和传输本身，就要回头查驻留池是不是在频繁抖动，以及预取有没有真正和计算重叠上。</p>
 <h2 id="exercises">7. 练习与实验</h2>
-<div class="training-exercise"><h3>练习 1：异构 rank 的有效工作</h3><p>四行 rank=[16,4,8,4]，输入输出宽度都是 4096。计算有效 FLOPs、全补到 16 的 FLOPs 和无效占比。</p><details><summary>展开参考解答</summary><p>有效量 \(2\times8192\times32=524288\) FLOPs；补齐后 1048576 FLOPs。无效工作占补齐总量的 50%，相对有效工作多出 100%。</p></details></div><div class="training-exercise"><h3>练习 2：请求 C 能否准入</h3><p>沿用图中的 64 MiB 预算。如果 A、B 都有活动引用，如何处理 C？如果 B 已空闲呢？</p><details><summary>展开参考解答</summary><p>两者都活动时，可用20 MiB小于36 MiB需求，C进入等待或明确的抢占流程。B空闲时，计划回收16 MiB，提交C权重与4 MiB KV后总量恰好64 MiB。</p></details></div><div class="training-exercise"><h3>练习 3：版本切换的正确边界</h3><p>support 从 v3 更新到 v4，仍有 v3 请求运行。给权重、路由与 prefix cache 各写一条不变量。</p><details><summary>展开参考解答</summary><p>运行请求绑定不可变v3；新请求解析到v4；cache键包含实际revision和缩放等条件。v3权重槽位在最后一次GPU使用结束后回收。这样同一请求的前后步骤具有同一计算身份。</p></details></div><div class="training-exercise"><h3>练习 4：LRU 的循环抖动</h3><p>A、B、C 等大，依次访问 A→B→C→A→B→C，初始为空，访问结束即释放活动引用。容量为2份与3份时，各有多少次miss？</p><details><summary>展开参考解答</summary><p>容量2时六次都miss，每次驱逐下一轮将需要的对象。容量3时前三次miss、后三次hit。第三份驻留权重占用的显存还要与KV并发收益比较。</p></details></div><p><a href="/posts/multi-adapter-serving/lab.py">下载 lab.py</a>，运行分组正确性、原子准入和缓存身份实验：</p><pre><code>python3 -m pip install numpy
+<div class="training-exercise"><h3>练习 1：异构 rank 的有效工作</h3><p>一个 batch 里有四行，rank 分别是 \([16, 4, 8, 4]\)，输入和输出宽度都是 4096。算一下有效 FLOPs、全部补齐到 rank 16 后的 FLOPs，以及无效计算的占比。</p><details><summary>展开参考解答</summary><p>有效运算量是 \(2 \times (4096+4096) \times (16+4+8+4) = 2 \times 8192 \times 32 = 524{,}288\) FLOPs；全部补齐到 16 后总槽位变成 64，运算量涨到 \(1{,}048{,}576\) FLOPs。无效计算占了补齐总量的 50%，相当于在有效工作之外白白多做了 100%。</p></details></div>
+<div class="training-exercise"><h3>练习 2：请求 C 能否准入</h3><p>沿用第 3 节图中 64 MiB 的预算。如果 A、B 此刻都有活动引用，C 应该怎么处理？如果 B 已经空闲呢？</p><details><summary>展开参考解答</summary><p>A、B 都在使用时谁都不能淘汰，剩余 20 MiB 装不下 C 需要的 36 MiB，C 只能排队等待，或者触发明确的抢占流程。如果 B 已经空闲，准入器会在计划阶段选中回收 B 的 16 MiB，凑足 36 MiB 后一次性提交 C 的权重和 4 MiB 首轮 KV，总占用刚好压在 64 MiB。</p></details></div>
+<div class="training-exercise"><h3>练习 3：版本切换的正确边界</h3><p>线上把逻辑名 <code>support</code> 从 <code>v3</code> 切到 <code>v4</code> 时，还有 <code>v3</code> 的请求正在生成。请分别给路由、权重槽位和 prefix cache 各写一条不变量。</p><details><summary>展开参考解答</summary><p>路由上，正在运行的请求始终绑定不可变的 <code>v3</code>，只有新进请求才解析到 <code>v4</code>；权重上，<code>v3</code> 的显存槽位必须保留到最后一个在途 GPU kernel 完成后才能回收；缓存上，prefix cache 键必须包含实际的 revision 和缩放等前向条件。守住这三条，单条请求在整轮生成里就不会串版本。</p></details></div>
+<div class="training-exercise"><h3>练习 4：LRU 的循环抖动</h3><p>假设 A、B、C 三份 adapter 大小相同，初始显存为空，每次访问结束后立刻释放活动引用。按 A → B → C → A → B → C 的顺序访问，缓存容量分别是 2 份和 3 份时，各会触发多少次 miss？</p><details><summary>展开参考解答</summary><p>容量为 2 时 6 次全部 miss——每次刚把最久未用的那一份踢出去，下一轮偏偏就要用到它，形成典型的循环抖动；容量扩到 3 时前 3 次冷启动 miss，后 3 次全部 hit。当然，实际扩容时还要拿第三份常驻权重省下的换入耗时，去和它挤占掉的 KV 并发空间算总账。</p></details></div>
+<p><a href="/posts/multi-adapter-serving/lab.py">下载 lab.py</a>，可以在 CPU 上把分组正确性、原子准入和缓存身份隔离全部跑一遍：</p>
+<pre><code>python3 -m pip install numpy
 python3 lab.py
-python3 lab.py --budget-mib 112</code></pre><p>输出包含 <code>grouped / merged-row reference: PASS</code>、活动权重保护与原子准入检查，以及八类 prefix 身份隔离。将教学预算从 64 改为 112 MiB，queued 从 2 变为 0。再删去缓存键里的 adapter revision，观察哪一项隔离检查首先失败。</p><h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2310.18547">Punica：异构 LoRA 批处理</a></li><li><a href="https://arxiv.org/abs/2311.03285">S-LoRA：驻留、统一分页与异构 rank</a></li><li><a href="https://docs.vllm.ai/en/latest/features/lora.html">vLLM LoRA Adapters：注册、rank 与批内 adapter 数</a></li><li><a href="https://huggingface.co/docs/peft/developer_guides/lora#activated-lora-alora">PEFT aLoRA：invocation 边界与 KV cache 复用</a></li><li><a href="https://github.com/vllm-project/vllm/tree/main/vllm/lora">vLLM：LoRA 管理与执行实现</a></li></ul></article><nav class="series-pager" data-series="systems"></nav></main>
+python3 lab.py --budget-mib 112</code></pre>
+<p>脚本会依次验证 <code>grouped / merged-row reference / restored order: PASS</code>、活动权重保护与原子准入，以及八类 prefix 身份隔离。把教学预算从默认的 64 MiB 调到 112 MiB 后，输出里的 <code>queued</code> 会从 2 降到 0；你也可以动手把 <code>prefix_key</code> 里的 adapter revision 删掉再跑一遍，看看哪一项隔离断言会最先炸出来。</p>
+<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2310.18547">Punica：异构 LoRA 批处理</a></li><li><a href="https://arxiv.org/abs/2311.03285">S-LoRA：驻留、统一分页与异构 rank</a></li><li><a href="https://docs.vllm.ai/en/latest/features/lora.html">vLLM LoRA Adapters：注册、rank 与批内 adapter 数</a></li><li><a href="https://huggingface.co/docs/peft/developer_guides/lora#activated-lora-alora">PEFT aLoRA：invocation 边界与 KV cache 复用</a></li><li><a href="https://github.com/vllm-project/vllm/tree/main/vllm/lora">vLLM：LoRA 管理与执行实现</a></li></ul></article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {}}</script>
-<script src="/assets/article-steps.js?v=1c7283b439be"></script><script>(()=>{const names=['B₀','A₁','C₂','A₃'];const host=document.querySelector('#group-rows');host.innerHTML=names.map(n=>'<span>'+n+'</span>').join('');const strings=['原始 row_id = [0,1,2,3]；底座输出保持这个顺序。','A 取 rows=[1,3] → 两行增量写回第 1、3 行。','B 取 rows=[0] → 增量写回第 0 行。','C 取 rows=[2] → 增量写回第 2 行。'];const active=[[],[1,3],[0],[2]];ArticleSteps.mount('#adapter-group',{steps:strings.map((x,i)=>({title:i===0?'保留行身份':'计算分组',caption:x})),render(s,i){[...host.children].forEach((e,j)=>e.classList.toggle('on',active[i].includes(j)));document.querySelector('#group-state').textContent=i===0?'底座：XWᵀ':i===1?'排序索引 [1,3,0,2]；已完成 A':i===2?'已完成 A、B':'最终输出顺序仍为 B₀、A₁、C₂、A₃'}});const vals=[['A','B','KV'],['A','B','KV'],['A','KV'],['A','KV','C','新KV']];const sizes={'A':16,'B':16,'KV':12,'C':32,'新KV':4};const lines=['已用44 MiB，剩20 MiB。新请求需要36 MiB。','计划回收空闲B的16 MiB；A保持固定，准入计划可满足全部需求。','回收B后已用28 MiB，空闲36 MiB。','C与首轮KV共同提交，总量64 MiB，空闲0 MiB。'];ArticleSteps.mount('#adapter-budget',{steps:lines.map((c,i)=>({title:['检查','预留计划','回收空闲对象','提交'][i],caption:c})),render(s,i){document.querySelector('#budget-cells').innerHTML=vals[i].map(n=>'<span class="on">'+n+'<br>'+sizes[n]+' MiB</span>').join('');document.querySelector('#budget-state').textContent=lines[i]}});})();</script><script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+<script src="/assets/article-steps.js?v=1c7283b439be"></script><script>(()=>{const names=['B₀','A₁','C₂','A₃'];const host=document.querySelector('#group-rows');host.innerHTML=names.map(n=>'<span>'+n+'</span>').join('');const strings=['原始 row_id = [0,1,2,3]；底座输出保持这个顺序。','A 取 rows=[1,3] → 两行增量写回第 1、3 行。','B 取 rows=[0] → 增量写回第 0 行。','C 取 rows=[2] → 增量写回第 2 行。'];const active=[[],[1,3],[0],[2]];ArticleSteps.mount('#adapter-group',{steps:strings.map((x,i)=>({title:i===0?'保留行身份':'计算分组',caption:x})),render(s,i){[...host.children].forEach((e,j)=>e.classList.toggle('on',active[i].includes(j)));document.querySelector('#group-state').textContent=i===0?'底座：XWᵀ':i===1?'排序索引 [1,3,0,2]；已完成 A':i===2?'已完成 A、B':'最终输出顺序仍为 B₀、A₁、C₂、A₃'}});const vals=[['A','B','KV'],['A','B','KV'],['A','KV'],['A','KV','C','新KV']];const sizes={'A':16,'B':16,'KV':12,'C':32,'新KV':4};const lines=['已用44 MiB，剩20 MiB。新请求需要36 MiB。','计划回收空闲B的16 MiB；A保持固定，准入计划可满足全部需求。','回收B后已用28 MiB，空闲36 MiB。','C与首轮KV共同提交，总量64 MiB，空闲0 MiB。'];ArticleSteps.mount('#adapter-budget',{steps:lines.map((c,i)=>({title:['检查','预留计划','回收空闲对象','提交'][i],caption:c})),render(s,i){document.querySelector('#budget-cells').innerHTML=vals[i].map(n=>'<span class="on">'+n+'<br>'+sizes[n]+' MiB</span>').join('');document.querySelector('#budget-state').textContent=lines[i]}});})();</script><script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

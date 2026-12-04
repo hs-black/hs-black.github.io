@@ -25,76 +25,81 @@
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>DeepSeek-V4-Flash 架构：一个 token 的旅程</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="systems"></nav>
 <article class="prose">
-<p>一个 token 走进 DeepSeek-V4-Flash 时，携带的是一个 4096 维向量。经过 43 层处理，它要完成两件事：从过去的上下文里取出相关信息，再用少量专家把当前表示向前推进。它有 284B 总参数，每个 token 激活约 13B。较小的激活规模来自稀疏专家，较小的历史读取来自局部窗口与压缩注意力。</p>
-<p>这两件事对应 attention 和 MoE。围在它们外面的 mHC 维护四路残差，让每个子层能够选择从哪些信息流读取、向哪些信息流写回。主干处理完成后，四路信息合并，输出头为 129,280 个词表项产生 logits，采样器再选出下一枚 token。</p>
+<p>一个 token 走进 DeepSeek-V4-Flash 时，只是个 4096 维的向量。接下来的 43 层里，每一层都在做两件事：靠 attention 从历史上下文里捞出相关信息，再挑出少量 MoE 专家加工当前表示。模型总参数 284B，但稀疏路由把单 token 的激活参数压到了约 13B；同时，局部滑窗加上压缩注意力，让它读长上下文时不必每次都把整段历史从头扫到尾。</p>
+<p>包在 attention 和 MoE 外层的，是维护四路残差的 mHC：每个子层都能自己决定从哪几路读输入、把算完的结果写回哪几路。跑完 43 层主干后，四路残差合为一路，经输出头算出 129,280 维的词表 logits，再交给采样器选出下一个 token。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#shape">先把一个 Block 的张量画清楚</a></li><li><a href="#mhc">四路残差怎样混合</a></li><li><a href="#attention">共享 KV、分组投影与 attention sink</a></li><li><a href="#compression">压缩记忆的内容与可见时间</a></li><li><a href="#selection">CSA 与 HCA 的计算账本</a></li><li><a href="#moe">专家选择与专家内部计算</a></li><li><a href="#debug">把架构落实为一致性检查</a></li><li><a href="#practice">练习与实验</a></li></ol></nav>
 <section id="shape"><h2>1. 先把一个 Block 的张量画清楚</h2>
-<p>设 \(\htmlData{symbol=batch}{B}\) 是请求数，\(\htmlData{symbol=query}{S}\) 是每条请求本次处理的 token 数，\(\htmlData{symbol=width}{d}=4096\) 是隐藏宽度。Embedding 把输入映射成 \([B,S,d]\)，进入主干时扩展为 \([B,S,4,d]\)。每个 attention、MoE 子层先通过 mHC 将四路汇成一份 \([B,S,d]\)，完成计算后，再把输出写回四路。</p>
+<p>设 \(\htmlData{symbol=batch}{B}\) 是请求数，\(\htmlData{symbol=query}{S}\) 是每条请求本轮送入的 token 数，\(\htmlData{symbol=width}{d}=4096\) 是隐藏宽度。Embedding 先把输入映成 \([B,S,d]\)，进主干前扩成 4 路 \([B,S,4,d]\)。之后每过一个 attention 或 MoE 子层，mHC 先把四路汇回一份 \([B,S,d]\) 喂给子层，算完再写回四路。</p>
 <div class="table-wrap"><table class="ds-table"><thead><tr><th>位置</th><th>逻辑形状</th><th>每个输入 token 的元素数</th></tr></thead><tbody><tr><td>残差流</td><td>[B, S, 4, 4096]</td><td>16384</td></tr><tr><td>Attention / MoE 输入</td><td>[B, S, 4096]</td><td>4096</td></tr><tr><td>全部 query 头</td><td>[B, S, 64, 512]</td><td>32768</td></tr><tr><td>shared KV</td><td>[B, S, 512]</td><td>512</td></tr><tr><td>一个专家中间态</td><td>[路由到该专家的 token 数, 2048]</td><td>2048</td></tr></tbody></table></div>
-<p>Decode 时通常 \(S=1\)，prefill 时一条请求会提供多行输入。线性投影实际处理 \(BS\) 行，因此 batch、prompt 长度和专家分组共同决定矩阵乘能否形成足够大的工作块。四路残差增加的是每层持续传递的激活；attention 头数增加的是 query 及其输出的计算量。它们在内存账本中应分别计数。</p>
-<p>Flash 的前两层采用纯滑动窗口 attention。其余 41 层包含 21 个 CSA 层和 20 个 HCA 层。 从第 3 层起，CSA 与 HCA 交替，最后一层为 CSA。各层都保留最近 128 个 token 的局部窗口；CSA 再选读较细的压缩记忆，HCA 则读取较粗的全部压缩记忆。</p></section>
+<p>Decode 时通常 \(S=1\)，prefill 时一条请求会一口气送进很多 token。线性投影实际吃的都是合并后的 \(BS\) 行，所以 batch 大小、prompt 长度以及专家分流后的每组行数，共同决定了矩阵乘能不能把算力喂饱。顺着上表的元素数也能分清两笔账：四路残差放大的是层间一直带着走的激活（16,384 维），64 个 512 维 query 头放大的是子层内的计算和临时张量（32,768 维），而真正要长期存进 KV cache 的，缩回了每 token 512 维。</p>
+<p>在 43 层主干的排布上，前 2 层只用纯滑动窗口 attention，从第 3 层起则由 CSA 和 HCA 交替铺开，直到最后一层以 CSA 收尾（共 21 层 CSA、20 层 HCA）。每一层都会盯住最近 128 个 token 的局部窗口；区别在于看更远的历史时，CSA 会从较细粒度的压缩记忆里挑最相关的读，HCA 则直接把较粗粒度的压缩记忆全部扫一遍。</p></section>
 <section id="mhc"><h2>2. 四路残差怎样混合</h2>
-<p>把四路旧残差记为 \(x_0,x_1,x_2,x_3\)，每一路都是 \(d\) 维。mHC 先生成 4 个 pre 系数，将它们加权成子层输入 \(z\)。子层 \(F\) 产生一份新结果，再由 4 个 post 系数分发。与此同时，一个 \(4\times4\) 矩阵把旧残差混入新残差：</p>
+<p>标准 Transformer 只有一条残差流，子层算完直接加回去；mHC 把它扩成了四条 \(d\) 维的平行残差流 \(x_0,x_1,x_2,x_3\)。每经过一个子层 \(F\)，mHC 同时干三件事：用 4 个 pre 系数 \(p_i\) 把四路汇成一份 \(d\) 维输入 \(z\) 喂给子层；等子层算出 \(F(z)\)，再用 4 个 post 系数 \(q_j\) 按比例分摊回各路；与此同时，用一个 \(4\times 4\) 的混合矩阵 \(C\) 把四路旧残差重新洗牌：</p>
 $$z=\sum_{i=0}^{3}p_i x_i,\qquad y_j=q_jF(z)+\sum_{i=0}^{3}\htmlData{symbol=mix}{C_{ij}}x_i.$$
-<p>这里 \(p_i\) 是 pre 系数，\(q_j\) 是 post 系数；\(C_{ij}\) 的行表示旧流 \(i\)，列表示新流 \(j\)。将每条流放在矩阵的一行时，残差混合项就是 \(C^\top X\)。动态系数来自展开后的 \(4d\) 维输入：每个子层用 \([24,4d]\) 权重生成 4+4+16 个数。矩阵 \(C\) 经过 20 轮 Sinkhorn 行列归一化，行和与列和接近 1；pre 和 post 分别使用自己的门控约束。</p>
-<figure class="article-figure" id="mix-demo"><h3>四条流上的同一个坐标</h3><p class="ds-caption">取旧坐标 [2, 4, 6, 8]，pre=[0.1, 0.2, 0.3, 0.4]，post=[0.25, 0.5, 0.75, 1]，子层为 F(z)=2z。切换混合矩阵可以观察旧值被送到哪条新流。</p><div class="ds-controls"><label>残差混合<select id="mix-mode"><option value="identity">原位保留：C=I</option><option value="cycle">循环移位：旧 i → 新 i+1</option></select></label></div><div class="table-wrap"><table class="ds-table"><thead><tr><th>流</th><th>旧值 x</th><th>pre·x</th><th>混合后的旧值</th><th>新值 y</th></tr></thead><tbody id="mix-rows"></tbody></table></div><div class="ds-stats"><div><small>汇合输入 z</small><strong id="mix-z">待计算</strong></div><div><small>子层 F(z)</small><strong id="mix-f">待计算</strong></div><div><small>post 分发的贡献</small><strong id="mix-post">待计算</strong></div></div></figure>
-<p>这个坐标的汇合输入为 \(0.2+0.8+1.8+3.2=6\)。当 \(C=I\) 时，输出是 [5, 10, 15, 20]；循环移位时，旧值先变成 [8, 2, 4, 6]，再加上 [3, 6, 9, 12]，得到 [11, 8, 13, 18]。这个例子也提供了一个很有用的移植测试：用<strong>非对称</strong>混合矩阵验证转置方向。单位矩阵和对称矩阵会让两个方向得到相同结果，从而掩盖轴顺序错误。</p></section>
+<p>注意矩阵方向：\(C_{ij}\) 的行下标 \(i\) 对应旧流，列下标 \(j\) 对应新流。如果把四条旧流按行叠成 \(4\times d\) 的矩阵 \(X\)，残差混合项写出来就是 \(C^\top X\)——写代码时最容易把这里的转置搞反。这些系数都是跟着当前 token 动态算的：把四路拼成 \(4d\) 维向量，过一层 \([24,4d]\) 的线性映射，一次吐出 \(4+4+16\) 个数分别作为 pre、post 和 \(C\)。为了让残差穿过 43 层后既不爆炸也不衰减，\(C\) 还要做 20 轮 Sinkhorn 行列归一化，逼近行和、列和都为 1 的双随机矩阵；pre 和 post 也各自带门控约束。</p>
+<figure class="article-figure" id="mix-demo"><h3>四条流上的同一个坐标</h3><p class="ds-caption">取四路旧坐标 [2, 4, 6, 8]，pre = [0.1, 0.2, 0.3, 0.4]，post = [0.25, 0.5, 0.75, 1]，子层取 F(z) = 2z。切换下面的混合矩阵，看旧值被送去了哪条新流。</p><div class="ds-controls"><label>残差混合<select id="mix-mode"><option value="identity">原位保留：C=I</option><option value="cycle">循环移位：旧 i → 新 i+1</option></select></label></div><div class="table-wrap"><table class="ds-table"><thead><tr><th>流</th><th>旧值 x</th><th>pre·x</th><th>混合后的旧值</th><th>新值 y</th></tr></thead><tbody id="mix-rows"></tbody></table></div><div class="ds-stats"><div><small>汇合输入 z</small><strong id="mix-z">待计算</strong></div><div><small>子层 F(z)</small><strong id="mix-f">待计算</strong></div><div><small>post 分发的贡献</small><strong id="mix-post">待计算</strong></div></div></figure>
+<p>顺着上表算一遍：汇合输入 \(z=0.2+0.8+1.8+3.2=6\)，子层输出 \(F(z)=12\)，按 post 分摊到四路就是 \([3,6,9,12]\)。当 \(C=I\) 时，旧值原地不动，新残差就是 \([5,10,15,20]\)；换成「旧流 \(i\) 挪到新流 \(i+1\)」的循环移位后，旧值先轮转成 \([8,2,4,6]\)，叠加新贡献得到 \([11,8,13,18]\)。做模型移植时，顺手拿这样一个<strong>非对称</strong>矩阵做单测最管用——单位阵或对称阵下 \(C\) 和 \(C^\top\) 算出来一模一样，轴顺序写反了也完全看不出来。</p></section>
 <section id="attention"><h2>3. 共享 KV、分组投影与 attention sink</h2>
-<p>64 个 query 头分别提出问题，每个头有 512 个分量；同一个位置保存一份 512 维 shared KV，同时供 key 匹配和 value 汇总使用。它的前 448 维承载内容，末尾 64 维施加 RoPE。这样增加 query 头数主要扩大 query 侧，历史缓存仍按一份 shared KV 增长。</p>
-<p>Query 先经过 1024 维低秩中间态。将 \(BS\) 个输入展开为矩阵，形状变化为</p>
+<p>Flash 每层有 64 个 512 维的 query 头，但每个历史位置只存<strong>一份</strong> 512 维的 shared KV——所有头共用它，而且同一份向量既当 key 做匹配、又当 value 做汇总。其中前 448 维装内容信息，末尾 64 维施加 RoPE。这样哪怕把 query 头数拉大，KV cache 依然只按每 token 512 维增长。</p>
+<p>为了压住 query 侧的权重规模，输入不会直接映到 \(64\times 512\)，而是先压到 1024 维的低秩中间态，过一次 RMSNorm 后再升维；拆成 64 个头之后，再逐头归一化并给末尾 64 维加上 RoPE。把 \(BS\) 个输入展开成矩阵，形状变化是：</p>
 $$[BS,4096]\longrightarrow[BS,1024]\longrightarrow[BS,64\times512].$$
-<p>两次投影之间有 RMSNorm；投影后还要按头做归一化，并对最后 64 维施加 RoPE。这两块投影权重共 \(4096\times1024+1024\times64\times512=36\text{ Mi}\) 个参数，而直接投影需要 128 Mi。Mi 表示 \(2^{20}\)。低秩减少权重，也引入中间张量和额外算子；实际耗时取决于形状与 kernel 融合。</p>
-<p>一个 query 的候选集合由局部位置与可见压缩条目组成。设 \(a_j=q^\top k_j/\sqrt{512}\) 是候选 \(j\) 的分数，\(s\) 是该 query 头的 learned sink 分数，输出为</p>
+<p>两块投影权重合起来只有 \(4096\times1024+1024\times64\times512=36\text{ Mi}\) 个参数（\(\text{Mi}=2^{20}\)），比直接投影（128 Mi）省掉近四分之三；代价是多出一份 1024 维的中间张量和一次归一化。</p>
+<p>做注意力时，一个 query 看到的候选池把「局部窗口里的原始 token」和「当前可见的压缩条目」拼在一起，统一放进同一个 softmax。设候选 \(j\) 的打分为 \(a_j=q^\top k_j/\sqrt{512}\)，该 query 头还自带一个可学习的 sink 标量 \(s\)，输出写成：</p>
 $$o=\frac{\sum_j e^{a_j}v_j}{e^s+\sum_j e^{a_j}}.$$
-<p>Sink 提供一个 value 为零的额外选项，因此贡献分母。两个候选分数为 \(\ln2,0\)，value 为 4、10，sink 分数为 0 时，输出是 \((2\times4+10)/(2+1+1)=4.5\)。局部与压缩候选共享这一个分母。实现时可以先减去所有分数的最大值，再累计指数和，获得数值稳定的同一结果。</p>
-<p>Attention 输出先对 RoPE 部分做逆旋转，再按 8 组整理；每组 8 个头，即 4096 维。每组从 4096 映射到 1024，拼接后映射回 4096 维。于是输出投影的形状是 \([64,512]\to[8,4096]\to[8,1024]\to[4096]\)，共 64 Mi 参数。分组的 reshape、inverse RoPE 和矩阵转置都属于需要逐项复现的计算。</p></section>
+<p>你可以把 sink 当成一个「value 恒为 0 的虚拟 token」：它不往分子加东西，但会分走一部分分母权重，让注意力在没有合适历史可看时有地方可去。拿个小数算一下：假设两个候选分数分别是 \(\ln 2\) 和 \(0\)，对应 value 为 4 和 10，sink 分数 \(s=0\)，那么输出就是 \((2\times4+10)/(2+1+1)=4.5\)。写实现时，记得把 \(s\) 和所有 \(a_j\) 一起求最大值再做平移，免得指数溢出。</p>
+<p>因为 shared KV 的末尾 64 维带着 RoPE，attention 汇总完之后要先对这 64 维做一次逆旋转（inverse RoPE），再进两级分组输出投影：把 64 个头每 8 个编成一组（每组 4096 维），各组先压到 1024 维，拼成 8192 维后再统一映回 4096 维：</p>
+$$[64,512]\longrightarrow[8,4096]\longrightarrow[8,1024]\longrightarrow[4096].$$
+<p>两步投影各占 32 Mi，合起来 64 Mi 参数，比把 32,768 维直接映回 4096 维（128 Mi）刚好省掉一半。</p></section>
 <section id="compression"><h2>4. 压缩记忆的内容与可见时间</h2>
-<p>压缩器需要回答两个不同的问题：怎样汇总一组 token，以及从哪个 query 开始允许读取这份汇总。先看内容。对组内 token \(t\)，投影生成 value \(v_t\) 与 gate \(g_t\)，gate 还带有组内位置偏置。对每个通道 \(j\) 单独归一化：</p>
+<p>把历史 token 压成记忆，得先搞清楚两件事：「怎么压」以及「压出来的结果什么时候能被看见」。先看怎么压：对组里的每个 token \(t\)，压缩器都会投影出内容向量 \(v_t\) 和门控分数 \(g_t\)（带组内位置偏置），然后在每个通道 \(j\) 上独立做 softmax 加权：</p>
 $$c_j=\sum_{t\in\mathcal G}\frac{e^{g_{tj}}}{\sum_{u\in\mathcal G}e^{g_{uj}}}\,v_{tj}.$$
-<p>\(\mathcal G\) 是参与池化的位置集合，\(j\) 是向量通道。同一组的不同通道可以强调不同 token。例如一条通道的 values 为 [2,4,8,10]，归一化权重为 [0.1,0.2,0.3,0.4]，池化结果就是 7.4；随后整个向量再做 RMSNorm 和 RoPE。</p>
-<p>CSA 的步长 \(\htmlData{symbol=ratio}{r}=4\)，每个 token 投影出两份 512 维内容。一次池化取上一组的前半投影与当前组的后半投影，形成最多 8 个 token 的重叠窗口。首组的缺失位置用 \(-\infty\) gate 得到零权重。HCA 的步长为 128，一组使用自己的 128 个位置；压缩条目的 RoPE 位置取当前组起点。</p>
-<p>位置从 0 编号。处理完位置 \(t\) 后，完成组数为 \(\lfloor(t+1)/r\rfloor\)，可见的压缩索引满足</p>
+<p>这里 \(\mathcal G\) 是参与本次池化的 token 集合。因为 softmax 是<strong>逐通道</strong>做的，同一组里的不同通道可以各自挑最关心的 token，不是一锅炖的简单平均。比如某条通道的四个 value 是 \([2,4,8,10]\)，归一化权重是 \([0.1,0.2,0.3,0.4]\)，加权完就是 \(7.4\)；整条向量池化出来后，再过一遍 RMSNorm 并给末尾 64 维贴上 RoPE。</p>
+<p>CSA 和 HCA 的压缩细节略有不同。CSA 步长 \(\htmlData{symbol=ratio}{r}=4\)，但为了避免切块边界生硬，每个 token 会投影出前后两份 512 维内容（和对应的 gate）；每次池化把上一组的前半份和当前组的后半份拼起来，组成最多 8 个 token 的重叠窗口，第 0 组没有上一组，缺失位置的 gate 填 \(-\infty\) 让权重归零。HCA 则直接得多，步长 \(r=128\)，不重叠，每凑满 128 个 token 就在组内做一次池化。不管哪种，压缩条目的 RoPE 位置都取当前组的起始位置。</p>
+<p>再看什么时候能被看见。token 位置从 0 开始编号，只有凑满一整组 \(r\) 个 token，新的压缩条目才会落地。所以走到位置 \(t\) 时，已经凑满的组数是 \(\lfloor(t+1)/r\rfloor\)，query \(t\) 能读到的压缩条目索引必须严格小于这个数：</p>
 $$0\le j\lt\left\lfloor\frac{t+1}{r}\right\rfloor.$$
-<p>CSA 在 \(t=3\) 产生第 0 条、\(t=7\) 产生第 1 条；HCA 在 \(t=127\) 产生第 0 条。未完成组保存在 value/gate 状态里，等待后续输入。Prefill 虽然能并行计算整段压缩结果，每个 query 仍使用自己的完成组数作为因果边界。</p>
+<p>也就是说，CSA 要到 \(t=3\) 才吐出第 0 条记忆、\(t=7\) 吐出第 1 条，HCA 则要等到 \(t=127\) 才有第 0 条；还没凑满的那一截只能先暂存在 value/gate 缓冲区里。注意，prefill 时虽然可以一口气并行把整段序列的压缩条目全算出来，但每个 query 做注意力时依然必须卡死自己的完成组数，不能偷看后面的组。</p>
 <figure class="article-figure" id="compress-demo"><h3>完成一组，才增加一条可读记忆</h3><div class="ds-controls"><label>压缩步长<select id="compress-ratio"><option value="4">CSA：4 token</option><option value="128">HCA：128 token</option></select></label><label>刚处理的位置 t<input id="compress-position" type="range" min="0" max="260" value="2"><output id="compress-t">2</output></label></div><div class="ds-stats"><div><small>已完成组数</small><strong id="compress-count">0</strong></div><div><small>当前未完成组</small><strong id="compress-fill">3 / 4</strong></div><div><small>最后一条压缩记忆的 RoPE 位置</small><strong id="compress-rope">尚无</strong></div></div><div class="ds-progress" aria-hidden="true"><span id="compress-progress"></span></div><p class="ds-state" id="compress-explain"></p></figure>
-<p>这个状态机决定了 chunked prefill 的交接内容。新 chunk 除了接收已经完成的压缩 KV，还要接收未完成组的 value、gate 和组内偏移。对 CSA 还需携带上一组，用于下一次重叠池化。只传压缩结果会丢掉这些继续计算所需的状态。</p></section>
+<p>这套状态机直接决定了 chunked prefill 跨块交接时必须带什么状态：除了已经落盘的压缩 KV，还得把当前未凑满那一组的 value、gate 和组内偏移一并交过去；如果是 CSA，还要多带上一组的前半投影，留着给下一次重叠池化用。</p></section>
 <section id="selection"><h2>5. CSA 与 HCA 的计算账本</h2>
-<p>CSA 先用一个较小的 Indexer 给所有可见压缩条目打分，再让主 attention 读取分数最高的 512 条。Indexer 有 64 个 128 维 query 头，共享一份 128 维压缩索引缓存；分数为 \(s_j=\sum_h w_h\operatorname{ReLU}(q_h^\top k_j)\)。权重 \(w_h\) 由输入线性投影和缩放得到，可以为正或负。多卡按头分工时，先合并各头的分数，再执行 top-k。</p>
-<p>设历史长度 \(\htmlData{symbol=context}{N}\) 足够填满 128 token 局部窗口。CSA 主 attention 访问 \(128+\min(512,\lfloor N/4\rfloor)\) 个条目，HCA 访问 \(128+\lfloor N/128\rfloor\) 个条目。每个 query 的两次矩阵乘分别计算 QK 与加权 value，粗略 FLOPs 为 \(4HC\times512\)，这里 \(\htmlData{symbol=heads}{H}=64\)，\(C\) 是访问条目数。</p>
+<p>CSA 的压缩条目每 4 个 token 就冒出一条，序列一长全扫一遍还是太贵。所以它前面挡了一个轻量 Indexer，先给所有可见的压缩条目打分，再只放分数最高的 512 条进主 attention。Indexer 自己有 64 个 128 维 query 头，共用一份 128 维的压缩索引缓存，打分公式是：</p>
+$$s_j=\sum_h w_h\operatorname{ReLU}(q_h^\top k_j).$$
+<p>这里的头权重 \(w_h\) 由当前输入线性投影并缩放得到，可正可负。如果多卡按头切分，得先把各卡算出来的头分数加总，再统一做 top-k，不能在单卡上各自选。</p>
+<p>假设上下文长度 \(\htmlData{symbol=context}{N}\) 已经超过 128，局部窗口被填满。此时每个 query 在主 attention 里要读的条目数 \(C\) 分别是：CSA 为 \(128+\min(512,\lfloor N/4\rfloor)\)，HCA 为 \(128+\lfloor N/128\rfloor\)。因为每个 query 头都要和这 \(C\) 条 512 维的 shared KV 做一次 QK 内积、再做一次加权汇总，主 attention 这一段的粗略计算量就是 \(4HC\times 512\)（其中 \(\htmlData{symbol=heads}{H}=64\)）。</p>
 <figure class="article-figure" id="access-demo"><h3>上下文增长时，哪一项继续增长</h3><div class="ds-controls"><label>上下文长度<select id="access-context"><option value="32768">32,768 token</option><option value="131072">131,072 token</option><option value="1048576">1,048,576 token</option></select></label></div><div class="table-wrap"><table class="ds-table"><thead><tr><th>路径</th><th>主 attention 读数</th><th>QK + value FLOPs</th></tr></thead><tbody id="access-rows"></tbody></table></div><p class="ds-state" id="access-index"></p></figure>
-<p>固定 top-k 让 CSA 主 attention 的读数达到上限，Indexer 仍会扫描 \(N/4\) 个候选。HCA 压缩得更粗，随着历史增长继续读取更多摘要。在 N=65,536 时，HCA 有 512 个压缩条目，恰好达到 Flash 的 CSA 上限；之后 HCA 的读数继续上升。 在做性能预测时，把压缩器、Indexer、主 attention 分别计时，才能解释同样的主 attention 读数为什么会有不同延迟。</p></section>
+<p>切到不同上下文长度就能看出两条路径的增长曲线完全不一样：CSA 靠固定 top-512 把主 attention 的读数封死在 \(128+512=640\) 条，哪怕上下文拉到一百万也不会再涨——但代价藏在前面，Indexer 依然要老老实实扫过全部 \(\lfloor N/4\rfloor\) 个候选，所以延迟还是会跟着 \(N\) 往上走。HCA 则省掉了 Indexer，靠 128 倍粗压缩硬抗；上下文到 \(N=65{,}536\) 时，HCA 的压缩条目正好凑到 512 条，和 CSA 的主 attention 上限打平，再往后 HCA 的主 attention 读数就会反超 CSA。</p></section>
 <section id="moe"><h2>6. 专家选择与专家内部计算</h2>
-<p>每层有 \(\htmlData{symbol=experts}{E}=256\) 个路由专家，每个 token 选择 6 个，再加一个总会执行的共享专家。前 3 层通过 token ID 查固定专家映射；后续层用 \(\sqrt{\operatorname{softplus}(xW_g^\top)}\) 得到路由分数。负载均衡 bias 参与选择，选中专家的组合权重由原始分数归一化，再乘 1.5：</p>
+<p>走出 attention 后，token 进入 MoE 子层。每层共有 \(\htmlData{symbol=experts}{E}=256\) 个路由专家，每个 token 从中挑 6 个，外加 1 个必定执行的共享专家。路由方式前后略有不同：前 3 层直接拿 token ID 查一张固定映射表，第 4 层起则用 \(\sqrt{\operatorname{softplus}(xW_g^\top)}\) 给各专家打分。注意一个容易写错的细节：负载均衡 bias 只参与 top-6 排序，真正拿来算加权系数的是<strong>原始分数</strong>——把选中的 6 个原始分数归一化后，再统一乘上 1.5：</p>
 <pre><code>scores = sqrt(softplus(x @ Wgate.T))
 ids = tid2eid[token_id] if layer_id &lt; 3 else topk(scores + bias, 6)
 weights = scores[ids] / scores[ids].sum() * 1.5
 y = sum(weights[j] * expert[ids[j]](x) for j in range(6))
 y += shared_expert(x)</code></pre>
-<p>这使 6 个路由权重之和为 1.5。共享专家独立贡献结果。用四个候选的简化算例检查实现：原始分数 [1,2,3,4]，bias=[4,0,0,0]，选择两个专家时选中第 0、3 个，权重是 [0.3, 1.2]。这样可以分别核对专家 ID 与加权结果。</p>
-<p>一个专家含三块矩阵，gate/up 从 \(d\) 映射到中间宽度 \(\htmlData{symbol=intermediate}{m}=2048\)，down 再映射回 \(d\)。对齐这份模型的计算顺序是先投影、做 FP32 中间运算，将 up 限在 [−10,10]、gate 上限设为 10，然后计算 SwiGLU：</p>
+<p>这样 6 个路由专家的权重和恒为 1.5，共享专家则直接以 1 的权重加在外面。拿个 4 选 2 的小例子验证最直观：设原始分数是 \([1,2,3,4]\)，bias 是 \([4,0,0,0]\)，加上 bias 后变成 \([5,2,3,4]\)，挑出第 0 和第 3 号专家；但算权重时要退回原始分数 \([1,4]\) 去做归一化再乘 1.5，得到 \([0.3,1.2]\)——如果你顺手拿带 bias 的 \([5,4]\) 去归一化，ID 虽然一样，权重就全偏了。</p>
+<p>每个专家内部都是标准三矩阵 SwiGLU：gate（\(W_1\)）和 up（\(W_3\)）把 \(d=4096\) 映到中间宽度 \(\htmlData{symbol=intermediate}{m}=2048\)，down（\(W_2\)）再映回 4096。要和官方推理对齐，中间激活必须在 FP32 下先做裁剪再相乘——gate 封顶在 10，up 截断到 \([-10,10]\)：</p>
 $$E(x)=W_2\left[\operatorname{SiLU}(\min(W_1x,10))\odot\operatorname{clip}(W_3x,-10,10)\right].$$
-<p>路由权重可以乘在 down 投影之前。共享专家也使用相同的激活裁剪配置。单个专家有 \(3dm=24\) Mi 参数，主干全部路由专家合计 277.025 B；每个 token 经过的 6+1 个专家合计约 7.575 B 参数。完整模型的 284B 参数还包含 attention、embedding、路由与其他模块，整体每 token 激活约 13B。</p>
-<p>当 batch 有 128 个 token 时，共有 128×6=768 次路由分配。若均匀分布到 256 个专家，每个专家平均处理 3 行。把每个专家的行数画成直方图，可以区分小矩阵普遍偏小与少数专家形成热点；前者需要合批或 grouped GEMM，后者还涉及路由和负载分配。 最后一层残差经合并和 RMSNorm 进入词表头。深度为 1 的 MTP 分支额外预测后续 token，可用作投机草稿；草稿的接受率与验证成本决定它对服务延迟的贡献。</p></section>
+<p>路由权重可以提前乘在 down 投影之前，共享专家同样走这套激活裁剪。顺手算一下参数账：单个专家有 \(3dm=24\text{ Mi}\) 参数，43 层里全部 256 个路由专家堆起来就占了 277.025 B，几乎撑起了整个 284B 模型；但单个 token 实际穿过的 6+1 个专家只用到约 7.575 B 参数，再算上 attention、embedding、路由和其他模块，每 token 总激活大约 13B。</p>
+<p>稀疏激活虽然省了总计算量，但也把矩阵切碎了。假设一个 batch 有 128 个 token，总共产生 \(128\times 6=768\) 次路由；哪怕完全均匀地分给 256 个专家，每个专家平均也只分到 3 行输入。工程上调 MoE 吞吐时，把各专家分到的行数拉一张直方图最直观：如果整体都很矮，瓶颈在小矩阵利用率低，要靠加大合批或 grouped GEMM 兜底；如果冒出少数极高的尖峰，那就是路由倾斜打出了热点。</p>
+<p>跑完第 43 层后，四路残差合并成一路，经 RMSNorm 送进词表头，吐出 129,280 维 logits。主干末尾还挂了一个深度为 1 的 MTP 分支，用来多猜一步后续 token，推理时可以直接拿来做投机解码的草稿。</p></section>
 <section id="debug"><h2>7. 把架构落实为一致性检查</h2>
-<p>移植实现时，先固定输入 token、模型权重、dtype 和并行配置，按层保存中间检查点：mHC 汇合值、压缩 KV、Indexer 分数与 top-k IDs、attention 输出、专家输出。找到首次显著分歧后，只比较这一段算子。对于经过量化或改变归约顺序的实现，同时记录最大绝对误差、相对误差与最终 logits 排序。</p>
-<div class="table-wrap"><table class="ds-table"><thead><tr><th>具体症状</th><th>关键证据</th><th>下一步</th></tr></thead><tbody><tr><td>短输入正确，4 / 8 token 附近开始偏离</td><td>完成组数、写入槽位、pooling 前的 token 范围</td><td>核对严格小于边界、跨组 remainder、CSA 两半投影</td></tr><tr><td>mHC 输入一致，混合后立即不同</td><td>非对称 C 与四路旧残差</td><td>逐坐标检查旧流轴上的求和和 C 的转置</td></tr><tr><td>路由 ID 一致，MoE 输出不同</td><td>原始 scores、权重、共享专家 gate/up</td><td>核对 route scale、bias 的使用位置及激活裁剪</td></tr><tr><td>改变合批请求后才出现差异</td><td>首次分歧的 logit、top-k 次序与归约结果</td><td>固定 backend 与 batch，分别测试压缩状态和归约路径</td></tr></tbody></table></div>
-<p>这些检查能捕捉 shape 正确而语义错误的实现。mHC 的转置错误就属于这一类：矩阵仍是 4×4，运行时无法靠形状发现它。共享专家的裁剪顺序也需要与当前 checkpoint 的推理路径对应。将它们写成小张量回归测试，比只比较最终生成文本更容易定位问题。</p></section>
+<p>把模型往新推理框架里移植时，最忌讳一上来就对着最终生成文本干瞪眼。稳妥的做法是先锁死输入 token、权重、dtype 和并行配置，逐层落五个检查点：mHC 汇合值、压缩 KV、Indexer 分数与 top-k IDs、attention 输出、专家输出。顺着层号找到第一次冒出明显偏差的地方，把排查范围直接缩到那一段算子就行；如果引入了量化或改了归约顺序，除了看最大绝对误差和相对误差，顺手把最终 logits 的排序也比一下，能很快分清是正常的数值漂移还是算子写错了。</p>
+<div class="table-wrap"><table class="ds-table"><thead><tr><th>具体症状</th><th>关键证据</th><th>下一步</th></tr></thead><tbody><tr><td>短输入正确，4 / 8 token 附近开始偏离</td><td>完成组数、写入槽位、pooling 前的 token 范围</td><td>核对严格小于边界、跨组余留状态与 CSA 前后两半投影</td></tr><tr><td>mHC 输入一致，混合后立即不同</td><td>非对称 C 与四路旧残差</td><td>逐坐标核对旧流轴上的求和方向与 C 的转置</td></tr><tr><td>路由 ID 一致，MoE 输出不同</td><td>原始 scores、权重、共享专家 gate/up</td><td>核对 1.5 缩放系数、bias 使用位置及激活裁剪</td></tr><tr><td>改变合批请求后才出现差异</td><td>首次分歧的 logit、top-k 次序与归约结果</td><td>锁死 backend 与 batch，分别排查压缩状态交接和归约路径</td></tr></tbody></table></div>
+<p>这张表专门用来抓那些「张量形状全对，算出来的语义却错了」的隐蔽 bug。像 mHC 的转置搞反，矩阵照样是 \(4\times 4\)，框架不会报任何错；共享专家漏了裁剪或裁剪顺序没对齐官方推理路径，同样会静悄悄地跑完。把这些边角逻辑拆成小张量单测，远比盯着长文本输出盲猜省时间。</p></section>
 <section id="practice"><h2>8. 练习与实验</h2>
-<div class="article-exercise"><h3>练习 1：把形状换成字节</h3><p>令 B=2、S=16，残差、全部 Q 和 shared KV 都按 BF16 存储。分别计算元素数与 KiB。</p><details><summary>展开解答</summary><p>残差为 2×16×4×4096=524288 个元素，占 1024 KiB；Q 为 2×16×64×512=1048576 个元素，占 2048 KiB；shared KV 为 16,384 个元素，占 32 KiB。BF16 每元素 2 字节，1 KiB=1024 字节。</p></details></div>
-<div class="article-exercise"><h3>练习 2：选择分数与组合权重</h3><p>scores=[1,2,3,4]，bias=[4,0,0,0]，选两个专家，route scale=1.5。求 ID、权重及权重之和。</p><details><summary>展开解答</summary><p>选择分数 [5,2,3,4] 得到 ID [0,3]。取原始分数 [1,4]，除以 5，再乘 1.5，得到 [0.3, 1.2]，和为 1.5。将选择分数直接归一化会改变这次输出。</p></details></div>
-<div class="article-exercise"><h3>练习 3：一个因果边界错误</h3><p>程序放行 j≤⌊(t+1)/4⌋ 的压缩条目。t=6、7 时分别多放行哪个条目？怎样改正？</p><details><summary>展开解答</summary><p>t=6 时完成 1 组，合法索引是 0，错误规则多放行 1；t=7 时完成 2 组，合法索引为 0、1，错误规则多放行 2。条件改为 j&lt;⌊(t+1)/4⌋。Prefill 中多出的条目可能含未来输入，decode 中则可能读取尚未写入的缓存。</p></details></div>
-<div class="article-exercise"><h3>练习 4：用非对称矩阵检查 mHC</h3><p>将上图 C 改成“旧流 i 送到新流 i+1，末流回到第 0 流”。旧值为 [2,4,6,8]，F(z)=12，post=[0.25,0.5,0.75,1]。求新四路坐标。</p><details><summary>展开解答</summary><p>残差项 Cᵀx=[8,2,4,6]，新计算贡献为 [3,6,9,12]，合计 [11,8,13,18]。若误算 Cx，会得到 [4,6,8,2]+[3,6,9,12]=[7,12,17,14]。两个结果可以直接作为转置方向的测试用例。</p></details></div>
-<h3>运行小张量实验</h3><p>下载 <a href="lab.py">lab.py</a>，用 NumPy 检验 整段与逐 token 的重叠 pooling、路由 bias 和 mHC 的数值：</p><pre><code>python3 -m pip install numpy
+<div class="article-exercise"><h3>练习 1：把形状换成字节</h3><p>令 B = 2、S = 16，残差流、全部 Q 和 shared KV 都按 BF16 存储，分别算一下元素数和占用的 KiB。</p><details><summary>展开解答</summary><p>BF16 每元素占 2 字节，1 KiB = 1024 字节。残差流共 2×16×4×4096 = 524,288 个元素，占 1024 KiB；全部 Q 共 2×16×64×512 = 1,048,576 个元素，占 2048 KiB；shared KV 只有 2×16×512 = 16,384 个元素，占 32 KiB。</p></details></div>
+<div class="article-exercise"><h3>练习 2：选择分数与组合权重</h3><p>已知 scores = [1, 2, 3, 4]，bias = [4, 0, 0, 0]，选 2 个专家，route scale = 1.5。求选中的专家 ID、最终权重及权重之和。</p><details><summary>展开解答</summary><p>加上 bias 后排序分数为 [5, 2, 3, 4]，选出 ID [0, 3]。回到原始分数 [1, 4]，除以两者之和 5 再乘 1.5，得到权重 [0.3, 1.2]，权重之和为 1.5。注意不能拿 [5, 4] 直接归一化，否则权重会偏掉。</p></details></div>
+<div class="article-exercise"><h3>练习 3：一个因果边界错误</h3><p>如果代码错写成放行 j ≤ ⌊(t+1)/4⌋ 的压缩条目，在 t = 6 和 t = 7 时分别多放行了哪一条？该怎么改？</p><details><summary>展开解答</summary><p>t = 6 时只凑满 1 组，合法索引只有 0，错误条件多放行了 1；t = 7 时凑满 2 组，合法索引是 0 和 1，多放行了 2。把条件改成严格小于 j &lt; ⌊(t+1)/4⌋ 即可。不改的话，prefill 会直接偷看未来 token，decode 则会读到还没写入的脏缓存。</p></details></div>
+<div class="article-exercise"><h3>练习 4：用非对称矩阵检查 mHC</h3><p>把第 2 节交互图里的混合矩阵 C 换成「旧流 i 送到新流 i+1，末流回到第 0 流」。已知旧值 x = [2, 4, 6, 8]，F(z) = 12，post = [0.25, 0.5, 0.75, 1]，求更新后的四路坐标。</p><details><summary>展开解答</summary><p>旧残差轮转后得到 Cᵀx = [8, 2, 4, 6]，子层按 post 分摊的贡献是 [3, 6, 9, 12]，相加得 [11, 8, 13, 18]。如果把转置写反、错算成 Cx，会得到 [4, 6, 8, 2] + [3, 6, 9, 12] = [7, 12, 17, 14]——正好拿来当区分转置方向的测试用例。</p></details></div>
+<h3>运行小张量实验</h3><p>下载 <a href="lab.py">lab.py</a>，只用 NumPy 就能把整段与流式重叠 pooling、路由 bias 和 mHC 的数值跑一遍：</p><pre><code>python3 -m pip install numpy
 python3 lab.py</code></pre><pre><code>prefill == streaming: True
 pooled scalar: 7.400000
 routing weights: [0.3, 1.2]
-all checks passed</code></pre><p>先把输入长度改到 3、4、5、7、8、9，再比较整段与流式结果；随后把逐通道 gate 改成相同值，预测结果怎样变成等权池化。 将四路残差测试改为上题的循环矩阵，分别算 Cx 与 Cᵀx，并写出断言。保持每一步的预期数值，便能在换 kernel 或框架之后快速复查同一条语义。</p></section>
+all checks passed</code></pre><p>跑通后可以顺手改三处试试：一是把输入长度依次换成 3、4、5、7、8、9，看跨块边界上整段和流式是否依然逐位一致；二是把逐通道 gate 设成全相同，验证它会退化成等权均值池化；三是把末尾的 mHC 矩阵换成练习 4 的循环移位矩阵，对照 Cx 和 Cᵀx 的差值加上断言。</p></section>
 <section id="references"><h2>参考与延伸阅读</h2><ul>
 <li><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash">DeepSeek-V4-Flash 模型卡</a>、<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json">配置</a>与<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/model.py">推理实现</a>：模型维度、压缩状态、mHC、路由与激活顺序。</li>
 <li><a href="https://arxiv.org/html/2606.19348v1">DeepSeek-V4 技术报告</a>：混合压缩注意力、专家系统与模型配置。</li>
-<li><a href="https://github.com/NVIDIA/Megatron-LM/issues/4957">Megatron-LM #4957：mHC 混合方向</a>：历史移植问题，维护者确认修复；适合作为非对称矩阵回归用例。</li>
-<li><a href="https://github.com/huggingface/transformers/issues/46018">Transformers #46018：共享专家激活裁剪</a>：对照不同实现时需要核验的计算细节。</li>
-<li><a href="https://github.com/sgl-project/sglang/issues/36174">SGLang #36174：V4 确定性推理需求</a>：固定软件版本下，合批、压缩状态和 kernel 选择的回归范围。</li>
+<li><a href="https://github.com/NVIDIA/Megatron-LM/issues/4957">Megatron-LM #4957：mHC 混合方向</a>：真实移植中踩过的矩阵方向坑（已修复），正适合拿来做非对称矩阵回归测试。</li>
+<li><a href="https://github.com/huggingface/transformers/issues/46018">Transformers #46018：共享专家激活裁剪</a>：对照不同框架实现时，共享专家裁剪顺序的核对案例。</li>
+<li><a href="https://github.com/sgl-project/sglang/issues/36174">SGLang #36174：V4 确定性推理需求</a>：合批变化、压缩状态交接与 kernel 选择带来的确定性排查记录。</li>
 <li><a href="/posts/deepseek-v4-flash-inference/">Flash 逐卡推理</a> · <a href="/posts/deepseek-v4-pro/">V4-Pro 架构</a> · <a href="/posts/deepseek-v4/">技术报告精读</a>。</li></ul></section>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
@@ -125,5 +130,5 @@ all checks passed</code></pre><p>先把输入长度改到 3、4、5、7、8、9�
  $('access-context').addEventListener('change',access);access();
 })();
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

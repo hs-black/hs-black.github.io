@@ -90,8 +90,8 @@
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>IQuest-Q1：Stable SplitNorm、混合注意力与递归 MTP</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-23">2026-10-23</time></div></header>
 <nav class="series" data-series="reports"></nav>
-<article class="prose"><p>一个 coding agent 会反复读取代码、运行工具、检查输出，再把新的观察接回上下文。任务越长，模型面对的历史越多；模型越深，每层更新的尺度也越难控制。IQuest-Q1 用 320B 总参数、约 15B 激活参数，把稀疏专家、混合 attention 和稳定训练放在同一套结构里。</p>
-<p>有三个数字能抓住这套模型的计算特征：<strong>88 层、512K 上下文、每个 token 选择 8 个专家</strong>。88 层需要有效地利用深度；512K 需要控制历史状态；8 个专家决定一次前向实际经过哪些权重。沿着一个 token 的计算过程看，这些设计之间的关系会清楚很多。</p>
+<article class="prose"><p>Coding agent 干起活来动辄几十轮：读代码、跑工具、看报错，再把新输出接回上下文。上下文拉到几十万 token，KV cache 会把显存撑爆；网络堆到将近九十层，残差流的尺度又容易失控。IQuest-Q1（320B 总参数、约 15B 激活）的几个核心架构选择，正是冲着这两头来的。</p>
+<p>整套设计绕不开三个数字：<strong>88 层</strong>、<strong>512K 上下文</strong>和<strong>每 token 激活 8 个专家</strong>。深度逼着它改掉标准 Pre-Norm，超长上下文逼着它砍掉大部分层的全局 KV，256 选 8 的稀疏路由则直接划定了推理时的算力和显存边界。顺着一个 token 穿过整张网络的路径走一遍，这些部件怎么咬合在一起就清楚了。</p>
 <nav class="toc" aria-label="目录"><b>目录</b><ul>
 <li><a href="#overview">1. 一个 token 经过哪些张量</a></li>
 <li><a href="#splitnorm">2. Stable SplitNorm：让残差更新保持可见</a></li>
@@ -110,7 +110,7 @@
 </ul>
 </nav>
 <h2 id="overview">1. 一个 token 经过哪些张量</h2>
-<p>主干隐藏维度为 3,072。输入 token 经 embedding 变成一个 3,072 维向量，随后经过 88 层 attention 与 FFN，最后通过独立的 LM head 得到词表上的 logits。</p>
+<p>主干的隐藏维度是 3,072。一个 token 进来先查 embedding 变成 3,072 维向量，穿过 88 层 attention 与 FFN，最后经过不与 embedding 共享权重的 LM head，吐出 160,000 维词表上的 logits。</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -157,21 +157,21 @@
 </tr>
 </tbody>
 </table></div>
-<p>这里有一个容易影响实现的张量形状：Query 投影的输出宽度是 \(48\times128=6,144\)，KV 投影各为 \(8\times128=1,024\)。Attention 汇总出 6,144 维结果后，输出投影再将它压回 3,072 维。隐藏维度和所有 attention head 拼起来的宽度，各自承担不同的接口。</p>
-<p>8 个 KV 头由 48 个 Query 头共享，每组 6 个 Query 头。这是 GQA 在头维度上的共享。SWA 则限制某一层能读取哪些历史位置：每个 Query 只访问当前位置及窗口内的历史。两种节省可以同时使用。</p>
+<p>写代码时有个张量形状很容易踩坑：模型隐藏维度是 3,072，但 attention 里 48 个 Query 头拼起来的宽度其实是 \(48\times128=6{,}144\)（正好是隐藏维度的两倍），K、V 投影则各为 \(8\times128=1{,}024\)。所以 attention 算完会先得到 6,144 维，再靠输出投影压回 3,072 维——千万别默认 <code>num_heads * head_dim == hidden_size</code>。</p>
+<p>为了把 KV cache 压下来，模型在两个正交的方向上同时下手：头维度上用 GQA，48 个 Query 头分成 8 组，每 6 个共享 1 个 KV 头；序列维度上对大部分层用滑动窗口（SWA），每个 Query 只看最近 4,096 个位置。两边叠加，后面算显存账时省下来的空间非常可观。</p>
 <h2 id="splitnorm">2. Stable SplitNorm：让残差更新保持可见</h2>
-<p>先看普通 Pre-Norm 的一个 attention 子层。设 \(x\) 是输入隐藏向量，\(N\) 是 RMSNorm，\(A\) 是 attention：</p>
+<p>先回顾普通 Pre-Norm 的 attention 子层。设输入隐藏向量为 \(x\)，\(N\) 是 RMSNorm，\(A\) 是 attention：</p>
 <p>$$
 h=x+A(N(x)).
 $$</p>
-<p>左边那条残差路径把 \(x\) 原样向后传。随着层数增加，残差流不断累加更新。若将各层更新近似看成尺度相当、相关性较弱的向量，残差范数可能随深度增长，而后面一层加入的更新保持在相近尺度。更新相对于当前状态的比例于是变小。这会表现为后面一些层对输出的改变越来越弱；具体模型可以用删层实验、残差更新比和隐藏表示相似度来测量。</p>
-<p>SplitNorm 在 attention 入口处先归一化整条流，再从归一化后的状态建立残差：</p>
+<p>左边那条残差直连把 \(x\) 原封不动往后传。网络浅的时候这很好用，可堆到 88 层问题就来了：如果每层往里加的更新大小差不多、方向又彼此不太相关，残差流的范数就会随深度一路涨上去，而后面新加进来的更新还是原来的量级。结果越往深处，新更新在残差流里占的比例越小，深层越来越像在微调甚至“空转”。</p>
+<p>SplitNorm 的解法很干脆：既然残差流会越滚越大，干脆在每个 block 进门时先把整条流归一化，再从归一化后的状态 \(z\) 起步接残差——</p>
 <p>$$
 z=N_{\rm in}(x),\qquad h=z+A(z),\qquad
-y=h+F(N_{\rm ffn}(h)).
+y=h+F(N_{\rm ffn}(h)),
 $$</p>
-<p>这里 \(F\) 是 FFN。Attention 周围的残差起点是 \(z\)，FFN 周围的残差起点是 \(h\)。把这两个起点标出来，就能看清它怎样处理深度：每个普通 block 开始时重新控制主流尺度，同时让 FFN 的更新通过加法进入下一状态。</p>
-<p>Stable SplitNorm 再对 attention 的输出做 RMSNorm。将发布实现中的分支尺度也写出来，一个普通 block 是</p>
+<p>其中 \(F\) 是 FFN。注意两条残差的起点不同：attention 绕的是已经稳住尺度的 \(z\)，FFN 绕的则是加完 attention 后的 \(h\)。每进一个新 block，主流尺度就被拉回一次，不会任由范数随深度发散。</p>
+<p>Stable SplitNorm 在此基础上再加一道保险：把 attention 的输出也做一次 RMSNorm。连同发布实现里的分支缩放因子一起写出来，一个普通 block 的完整前向是：</p>
 <p>$$
 \begin{aligned}
 z&amp;=N_{\rm in}(x),\\
@@ -179,20 +179,19 @@ h&amp;=z+s_A N_{\rm attn}(A(z)),\\
 y&amp;=h+\htmlData{symbol=ffn-scale}{s_F} F(N_{\rm ffn}(h)).
 \end{aligned}
 $$</p>
-<p>\(s_A,s_F\) 分别是 attention 与 FFN 的输出尺度，\(N_{\rm attn}\) 的 gain 也是模型参数。发布配置里，普通层的 <code>attn_out_scale</code> 为 1，<code>ffn_out_scale</code> 约为 0.5388。部署时按 checkpoint 的 Norm 参数与这些 scale 执行。</p>
-<p>RMSNorm 自身的运算是</p>
+<p>其中的 RMSNorm 仍是标准形式，带逐维可学习 gain \(\gamma\) 和防除零常数 \(\epsilon\)：</p>
 <p>$$
-N(x)=\gamma\odot\frac{x}{\sqrt{d^{-1}\sum_{i=1}^{d}x_i^2+\epsilon}},
+N(x)=\gamma\odot\frac{x}{\sqrt{d^{-1}\sum_{i=1}^{d}x_i^2+\epsilon}}.
 $$</p>
-<p>其中 \(d\) 是向量宽度，\(\gamma\) 是逐维可学习 gain，\(\epsilon\) 用于稳定分母。Attention 输出的 RMSNorm 控制的是这一整次更新的尺度；FFN 的输出尺度则直接作用于分支结果。</p>
-<p>第 1 层承担从 embedding 进入深层主干的过渡，使用单独的 SandwichNorm：保留原输入残差，并对 attention 和 dense FFN 的输出都归一化。后面 87 层使用上述 Stable SplitNorm。实现 block fusion 时应分别检查首层与普通层的残差起点、Norm 位置和缩放顺序。[1–3]</p>
-<p>理解深度贡献可以继续看<a href="/posts/effective-depth/">有效深度</a>；RMSNorm 的归约与数值实现见 <a href="/posts/rmsnorm-kernel/">RMSNorm 算子</a>。</p>
+<p>\(s_A\) 和 \(s_F\) 分别是 attention 与 FFN 分支的缩放系数。在发布配置里，普通层的 <code>attn_out_scale</code> 为 1（缩放效果实际上已经吸收进了 \(N_{\rm attn}\) 的 gain），<code>ffn_out_scale</code> 约为 0.5388。</p>
+<p>唯一例外是第 1 层。它刚接过 embedding，用的是独立的 SandwichNorm：残差仍保留原输入 \(x\)，同时对 attention 和 dense FFN 的输出都做归一化；后面 87 层才切到上面的 Stable SplitNorm。写算子融合时别把全模型当成同一种 block，首层的残差起点和 Norm 位置跟后面 87 层不一样。[1–3]</p>
+<p>关于深层网络为什么会“越深越钝”，可以看<a href="/posts/effective-depth/">有效深度</a>；RMSNorm 的归约与数值细节见 <a href="/posts/rmsnorm-kernel/">RMSNorm 算子</a>。</p>
 <h2 id="hybrid">3. 3 层局部、1 层全局，为什么一共是 25 层全局</h2>
-<p>模型的前两层和最后两层使用 full attention。中间的 84 层重复 21 组“3 层 SWA + 1 层 full attention”，所以</p>
+<p>88 层并不是简单地 3:1 从头排到尾：最开头两层和最末尾两层全用 full attention，夹在中间的 84 层才按“3 层 SWA + 1 层 full attention”重复 21 组，算下来正好是</p>
 <p>$$
 L_{\rm full}=2+21+2=25,\qquad L_{\rm local}=21\times3=63.
 $$</p>
-<p>局部层让大部分 token 混合集中在最近 4,096 个位置；周期性的全局层负责从完整历史提取信息。经过全局层汇总的信息，可以继续进入后面的局部计算。首尾的额外全局层也参与模型的完整信息流。</p>
+<p>分工很明确：绝大多数层只盯最近 4,096 个 token，每隔三层插进来的全局层负责从整段长历史里捞远距离信息，捞出来再交给后面的局部层继续加工；首尾各多放两层全局注意力，用来把输入刚进来和输出前最后的全局上下文兜住。</p>
 
 <figure class="article-figure iq-figure" id="iq-cache">
   <h3>88 层各自保留多少历史？</h3>
@@ -205,26 +204,26 @@ $$</p>
     <div class="iq-memory-row"><span>63 层窗口 KV</span><div class="iq-memory-track"><i id="iq-local-bar" class="iq-key-local"></i></div><output id="iq-local-size">0.984 GiB</output></div>
     <div class="iq-memory-row iq-reference-row"><span>88 层全局，对照</span><div class="iq-memory-track"><i id="iq-reference-bar"></i></div><output id="iq-reference-size">1.375 GiB</output></div>
   </div>
-  <p class="iq-note">三条柱共用 176 GiB 的横轴。全局层随上下文增长；窗口层在窗口填满后保持相同容量。</p>
+  <p class="iq-note">三条柱共用 176 GiB 的横轴。超过 4,096 token 后，全局层一路线性上涨，窗口层则彻底锁死。</p>
   <div class="iq-stat-grid"><div class="iq-stat"><span>当前上下文</span><strong id="iq-context-tokens">4,096</strong><small>tokens</small></div><div class="iq-stat"><span>混合架构 KV 合计</span><strong id="iq-total-size">1.375</strong><small>GiB / 请求</small></div><div class="iq-stat"><span>相对全局对照</span><strong id="iq-cache-ratio">100.0%</strong><small>保留的 KV 容量</small></div></div>
-  <figcaption>单请求、8 个 KV 头、每头 128 维、K 与 V 均为 BF16。每层每个位置占 4,096 bytes。账本按窗口层及时回收旧 KV 计算；MTP、分页对齐和服务工作区另计。</figcaption>
+  <figcaption>单请求、BF16（8 个 KV 头 × 128 维），每层每个位置占 4,096 bytes；这里只算主干逻辑 KV，且假定窗口层会及时回收过期块。</figcaption>
 </figure>
 
 
-<p>长上下文 decode 时，局部层保存最近一个窗口的 K/V，全局层保存完整历史。于是缓存增长速度由 25 层全局 attention 主导。只在 attention mask 上屏蔽旧 token，显存占用仍取决于后端是否真的回收对应的缓存块。</p>
+<p>落到推理显存上，长上下文 decode 时 63 层局部注意力只需要守着 4,096 个位置的环形窗口，真正随序列长度膨胀的只剩 25 层全局注意力。不过要拿到这笔省下来的显存，前提是推理后端真的回收窗口外过期的 KV 块——如果只在 attention mask 里把旧 token 遮住，显存账并不会变小。</p>
 <h2 id="sink">4. Query-aware sink：允许一次 attention 少取一些历史信息</h2>
-<p>普通 softmax 的权重和为 1，即使当前 Query 与所有历史内容都不太相关，它也会将全部权重分给这些位置。给 attention 增加一个可学习的 sink key，并把它的 Value 设为零，就给了这次查询一个可调节的出口。</p>
-<p>固定一个 Query 头，设历史位置 \(j\) 的 attention logit 为 \(a_j=q^\top k_j/\sqrt{d_h}\)，其中 \(d_h=128\)。对应 Value 为 \(v_j\)。Sink 的 logit 是 \(a_\star=q^\top k_\star/\sqrt{d_h}\)，其 Value 为零。输出变成</p>
+<p>标准 softmax 有个天生的毛病：所有位置的权重加起来必须等于 1。哪怕当前 Query 和历史里的所有 token 都八竿子打不着，它也得硬着头皮把全部权重塞给某些旧位置。给每个头多配一个可学习的 sink key、但把它的 Value 固定成零，就等于给 softmax 开了个“泄压阀”——不想看历史时，把概率倒进这个零值槽里就行。</p>
+<p>固定一个 Query 头，记历史位置 \(j\) 的打分为 \(a_j=q^\top k_j/\sqrt{d_h}\)（\(d_h=128\)），对应的 Value 是 \(v_j\)；sink key \(k_\star\) 同样和当前 Query 算点积 \(a_\star=q^\top k_\star/\sqrt{d_h}\)，但 Value 为 \(0\)。于是输出变成：</p>
 <p>$$
 o=\frac{\sum_j e^{a_j}v_j}{e^{a_\star}+\sum_j e^{a_j}}.
 $$</p>
-<p>Sink 进入了 softmax 的分母。它获得越多权重，历史 Value 的总贡献就越小。因为 \(a_\star\) 随 Query 改变，不同 token、不同 Query 头可以选择不同强度的历史更新。</p>
+<p>\(e^{a_\star}\) 只进分母、不进分子：sink 抢走的概率越多，历史 Value 的整体输出就被压得越小。而且和固定标量偏置不同，这里的 \(a_\star\) 依赖当前 Query，所以每个 token、每个头都能自己决定这一步要从历史里取多少信息。</p>
 
 <figure class="article-figure iq-figure" id="iq-sink">
   <h3>给 softmax 一个可以分走概率的零值位置</h3>
   <p class="iq-note">教学数值：三个历史位置的 logits 是 ln 2、0、0，对应 V 是 1、3、−1。每条横柱表示该位置的 softmax 概率；sink 的 V 固定为 0。</p>
   <label class="iq-slider">sink logit <input id="iq-sink-score" type="range" min="-4" max="4" step="any" value="1.3862943611198906"><output id="iq-sink-score-value">1.386</output></label>
-  <p class="iq-note">滑块只改变教学算例中 sink 的分数；模型中的分数由当前 query 与可学习的 sink key 计算。</p>
+  <p class="iq-note">这里用滑块手动调 sink logit；真实模型里它由当前 query 和可学习的 sink key 做点积算出。</p>
   <div class="iq-probability-table" id="iq-sink-probabilities">
     <div class="iq-probability-row"><b>历史 A</b><div class="iq-probability-track"><i data-sink-bar="0"></i></div><output data-sink-prob="0">50.0%</output><span data-sink-term="0">0.500 × 1</span></div>
     <div class="iq-probability-row"><b>历史 B</b><div class="iq-probability-track"><i data-sink-bar="1"></i></div><output data-sink-prob="1">25.0%</output><span data-sink-term="1">0.250 × 3</span></div>
@@ -237,47 +236,44 @@ $$</p>
 </figure>
 
 
-<p>这个设计还能与普通 attention kernel 组合。令真实历史上的 log-sum-exp 为 \(\ell=\log\sum_j e^{a_j}\)，普通 attention 输出为 \(o_0\)，则</p>
+<p>更妙的是，这套机制不需要重写底层 FlashAttention kernel。记真实历史上的 log-sum-exp 为 \(\ell=\log\sum_j e^{a_j}\)，普通 attention 的输出为 \(o_0\)，把上式稍微变形就能得到：</p>
 <p>$$
 o=\frac{e^\ell}{e^\ell+e^{a_\star}}o_0
-=\sigma(\ell-a_\star)o_0.
+=\sigma(\ell-a_\star)\,o_0,
 $$</p>
-<p>\(\sigma\) 是 sigmoid。也就是说，kernel 返回普通 attention 的输出和 LSE 后，可以计算一个标量门来得到带 sink 的结果。公开实现正是利用这种关系：保留稳定的 softmax 归约，再补上 sink 对归一化分母的贡献。[3][4]</p>
-<p>发布实现为每个 KV 头保存一个 128 维 sink key，同组的 6 个 Query 头共享它，各自计算自己的点积。计算使用经过 QKNorm 和 partial RoPE 的 Query。Sink key 属于模型权重，其存储大小随层数和头数确定。</p>
-<p>这里的门作用于单个头的 Value 聚合。各头随后拼接、经过输出投影，再进入 Stable SplitNorm 的输出 RMSNorm。不同头的门会改变合成向量的方向；若所有头恰好同时乘上同一个正数，忽略 \(\epsilon\) 时，后续 RMSNorm 会消去这次共同的幅度变化。因此观察完整 block 时，要同时看各头的相对贡献和归一化后的分支方向。</p>
-<p>一个实用的核对方法是：先把 sink key 与零 Value 显式拼进小型 attention，作为参考结果；再检查 LSE 缩放版本是否一致。后面的 CPU 实验会完成这项比较，包括极大 logits 与被 mask 的位置。</p>
+<p>其中 \(\sigma\) 是 sigmoid。换句话说，只要让现成的高效 kernel 照常吐出 \(o_0\) 和 \(\ell\)，在外面补乘一个标量门 \(\sigma(\ell-a_\star)\) 就完全等价。公开的 vLLM 和 SGLang 实现正是走这条路，既保住了数值稳定的 softmax 归约，又不用把虚拟 token 塞进 KV cache。[3][4]</p>
+<p>细节上，发布实现按 GQA 分组，为每个 KV 头配一个 128 维的 sink key（同组 6 个 Query 头共享），直接拿经过 QKNorm 和 partial RoPE 之后的 Query 去和它做点积。还有一个容易看走眼的点：这个门是逐头乘在 Value 聚合上的，随后各头拼起来过输出投影，紧接着就会撞上 Stable SplitNorm 的输出 RMSNorm。如果所有头碰巧被乘上了完全相同的正数，忽略 \(\epsilon\) 时 RMSNorm 会把这层共同缩放直接抹平——真正起作用的是<strong>不同头各自被压掉多少</strong>，从而改变了拼接后向量的方向。</p>
+<p>自己写 kernel 集成时，最稳妥的校验方法是用小张量做对照：把 sink key 和全零 Value 显式拼进标准 attention 当真值，再去比 LSE 缩放版本（尤其是极大 logits 和整行被 mask 的边界情况）。第 13 节的 CPU 实验就是这么验的。</p>
 <h2 id="qknorm">5. QKNorm、Partial RoPE 和 FP8 要怎样接起来</h2>
-<p>Query 和 Key 的范数都会影响点积的大小。点积尺度过大时，softmax 很容易集中到极少数位置。QKNorm 在每个头内部归一化 Q/K，再进行位置变换和打分，使注意力尺度更容易控制。</p>
-<p>训练中的 QKNorm Clip 进一步约束 Norm 的 affine 参数，上限设为 10。这个约束作用在可学习的归一化参数上。检查训练稳定性时，可以同时记录 gain 的分布、Q/K 范数、attention logit 的范围和梯度峰值，判断放大来自哪一环。</p>
-<p>每个头的 128 个维度里，前 32 维应用 RoPE。将向量分成位置部分 \(q_p,k_p\) 与内容部分 \(q_c,k_c\)，第 \(t\) 个 Query 对第 \(j\) 个 Key 的点积可写成</p>
+<p>Q 和 K 的范数一旦飘高，点积就会把 softmax 推向饱和，梯度跟着消失。IQuest-Q1 先在每个头内部做 QKNorm 锁住 Q、K 的尺度，再施加位置旋转；训练期还额外加了 <strong>QKNorm Clip</strong>，把归一化层的可学习 gain 硬卡在 10 以内，堵死模型靠拉大 gain 绕开归一化的后门。</p>
+<p>位置编码用的是 Partial RoPE：每头 128 维里，只有前 32 维做旋转，后 96 维保持纯内容表示。把向量拆成位置段 \(q_p,k_p\) 和内容段 \(q_c,k_c\)，第 \(t\) 个 Query 对第 \(j\) 个 Key 的打分就分成两块：</p>
 <p>$$
 (R_tq_p)^\top(R_jk_p)+q_c^\top k_c.
 $$</p>
-<p>\(R_t,R_j\) 是对应位置的旋转。前一项携带相对位置信息，后一项保留内容匹配。SWA 使用 10,000 的 RoPE base，全局层在最终长上下文配置中使用 1,000,000；两类层分别适配窗口内关系和长距离关系。[1][2]</p>
-<p>低精度 kernel 又增加了一层数值约定。例如按 \(q\approx s_q\hat q\) 量化 Query，其中 \(\hat q\) 是 FP8 表示，\(s_q\) 是反量化尺度。Attention kernel 可能已经正确处理了这个 scale，但旁路计算 sink logit 时仍需要使用恢复尺度后的 Query：</p>
+<p>\(R_t,R_j\) 是对应位置的旋转矩阵：前一项编码相对位置，后一项只看语义匹配。两类注意力层的旋转频率也分开配——局部 SWA 层的 RoPE base 是 10,000，负责把 4,096 窗口内的近距离分辨清楚；全局层在 512K 最终配置里拉到了 1,000,000，专门撑开长距离跨度。[1][2]</p>
+<p>一旦上了 FP8 低精度推理，这里的接口还有个极隐蔽的坑。假设 Query 量化为 \(q\approx s_q\hat q\)（\(\hat q\) 是 FP8 数值，\(s_q\) 是反量化 scale），主 attention kernel 通常会自己把 \(s_q\) 乘回去，可你在旁路单独算 sink logit 时，很容易顺手直接拿 \(\hat q\) 和 \(k_\star\) 做点积。漏掉 \(s_q\) 的后果是 \(a_\star\) 尺度全歪：</p>
 <p>$$
 a_\star=\frac{(s_q\hat q)^\top k_\star}{\sqrt{d_h}}.
 $$</p>
-<p>若省去 \(s_q\)，sink 获得的概率会变化，最终输出门也随之变化。GQA 下还要核对 scale 究竟按 Query 头还是 KV 组存放。公开 vLLM 插件的测试覆盖了 FP8 scale、GQA 共享和非连续张量布局；这些都是移植自定义 attention 时值得保留的数值实验。[3]</p>
+<p>\(a_\star\) 错一点，sigmoid 门 \(\sigma(\ell-a_\star)\) 就会整体偏掉。在 GQA 下还要确认 \(s_q\) 究竟是按 Query 头还是按 KV 组排布——官方 vLLM 插件专门针对 FP8 scale、GQA 共享和非连续内存布局写了数值单测，自己移植 kernel 时照着这三项验一遍最省心。[3]</p>
 <h2 id="moe">6. 256 选 8：计算稀疏，权重仍要放得下</h2>
-<p>第 1 层使用 dense FFN，使初始 token 表示先经过一套公共变换。后面的每层含 256 个专家，router 为当前 token 选择 8 个。每个专家都是 SwiGLU：两条输入投影产生 gate 与内容，逐元素相乘后，再通过输出投影回到隐藏维度。</p>
-<p>设隐藏宽度为 \(d\)，专家中间宽度为 \(m\)，忽略 bias 时，一个专家有约 \(3dm\) 个参数。代入 \(d=3,072,m=1,536\)，87 层的 routed expert 权重总量为</p>
+<p>第 1 层用 dense FFN，让刚出 embedding 的 token 先过一遍公共特征变换；后面 87 层全部换成稀疏 MoE，每层 256 个路由专家、每次挑 8 个。每个专家都是标准的 SwiGLU（<code>gate</code>、<code>up</code>、<code>down</code> 三个矩阵，无偏置），隐藏维度 \(d=3{,}072\)、专家中间维度 \(m=1{,}536\)，单专家正好 \(3dm\) 个参数。把 87 层乘起来：</p>
 <p>$$
-87\times256\times3\times3,072\times1,536\approx315.28\text{B}.
+87\times256\times3\times3{,}072\times1{,}536\approx315.28\text{B}.
 $$</p>
-<p>专家权重占据了模型的绝大部分。每个 token 只经过少量专家，降低了当前前向的计算量；保存与部署时，整个专家集合仍占用存储。320B 参数按 BF16 粗算为 <strong>640 GB 权重</strong>。正式的设备容量账本还要加入 KV cache、临时张量、通信 buffer 与递归 drafter。</p>
-<p>MoE 的另一个瓶颈是每个专家分到多少 token。假设一批有 \(M\) 个 token，每个路由到 8 个专家，并且负载均匀，则每个专家平均收到</p>
+<p>也就是说，320B 总参数里几乎全装在专家权重里。计算确实省下来了——每个 token 只激活其中 8 个专家，算力开销压在 15B 级别——可部署时 256 个专家一个都不能少，光 BF16 权重就得吃掉约 <strong>640 GB</strong> 显存，KV cache、通信 buffer 和递归 drafter 还没算进来。</p>
+<p>稀疏度高到 256 选 8，还会带来另一个工程难题：每个专家分到的 token 实在太稀了。假设一个 batch 里有 \(M\) 个 token，即便路由完全均匀，每个专家平均也只能拿到</p>
 <p>$$
 n_{\rm expert}=\frac{8M}{256}=\frac{M}{32}\text{ 个 token}.
 $$</p>
-<p>当 \(M=32\) 时，平均只有 1 个；当 \(M=512\) 时，平均为 16 个。小批量容易落到小矩阵乘法和通信启动开销主导的区域。扩大批量可能改善 GEMM 利用率，也会增加排队和缓存占用。实际调优应一起观察专家 token 分布、grouped GEMM 时间、all-to-all 时间和请求延迟。进一步的跨卡账本见 <a href="/posts/scaling-moe/">MoE 与专家并行</a>。</p>
+<p>算两笔账就有体感：\(M=32\) 时，每个专家平均只分到 1 个 token；就算 batch 凑到 \(M=512\)，也才 16 个。小批量下 Tensor Core 根本喂不饱，耗时全花在读权重和 all-to-all 通信启动上；可一旦为了喂饱 grouped GEMM 硬把 batch 拉大，请求排队和 KV cache 压力又立刻反弹。具体的多卡切分与通信账本见 <a href="/posts/scaling-moe/">MoE 与专家并行</a>。</p>
 <h2 id="memory">7. 512K 上下文究竟需要多少 KV cache</h2>
-<p>现在把层数、窗口和 GQA 放到同一个式子里。令 \(B\) 为请求数，\(T\) 为每个请求的历史长度，\(h_{kv}=8\) 为 KV 头数，\(d_h=128\) 为头维度，\(b=2\) 为每个 BF16 元素的字节数，\(W=4,096\) 为窗口大小。逻辑 KV 存储量为</p>
+<p>现在把层数、窗口和 GQA 合在一张账单里。设并发请求数为 \(B\)，每条请求的历史长度为 \(T\)，KV 头数 \(h_{kv}=8\)、每头维度 \(d_h=128\)，BF16 每元素 \(b=2\) 字节，局部窗口 \(W=4{,}096\)。主干的逻辑 KV 容量是：</p>
 <p>$$
 M_{\rm KV}=2\htmlData{symbol=batch}{B} \htmlData{symbol=kv-heads}{h_{kv}}\htmlData{symbol=head-dim}{d_h} \htmlData{symbol=bytes}{b}
 \left[25\htmlData{symbol=context}{T}+63\min(\htmlData{symbol=context}{T},\htmlData{symbol=window}{W})\right].
 $$</p>
-<p>最前面的 2 对应 K 和 V。每层每个历史 token 占 \(2\times8\times128\times2=4,096\) 字节。令 \(B=1\)，得到下面的稳态容量：</p>
+<p>最前面的 2 对应 K 和 V，算下来每层每个 token 刚好占 \(2\times8\times128\times2=4{,}096\) 字节（4 KiB）。取单请求 \(B=1\)，不同上下文长度下的账如下：</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -308,20 +304,18 @@ $$</p>
 </tr>
 </tbody>
 </table></div>
-<p>若全部 88 层都保存完整历史，512K 会达到 176 GiB。混合 attention 将这个算例缩减约 3.45 倍。全局层贡献了 50 GiB，因此长上下文下继续压缩局部窗口，对总缓存的影响已经较小。</p>
-<p>这些数字采用单请求、局部窗口正常回收、无 padding 的逻辑 K/V；部署另列页块碎片、缓存池分组、prefill workspace 和 MTP 状态。TP=8 且 8 个 KV 头均匀分到各卡时，逻辑主干 KV 约为每卡 6.373 GiB。进一步增加 TP 时，还要查看后端是否复制 KV 头。</p>
-<p>一个具体的配置差异是：vLLM 0.30.0 的缓存规格实现保留了“关闭 hybrid allocator、SWA 按全历史分配”的路径，窗口 mask 仍然有效。要获得上表的容量收益，需要让 allocator 按层类型管理并回收旧块。[5]</p>
-<p>检验缓存实现，可以固定请求数逐步增长 \(T\)，分别记录 full 与 SWA 的有效缓存块：前者应继续增长，后者达到窗口容量后进入稳定区间。预分配的总显存可能一直不变，因此还要看已使用块数和剩余容量。再比较一次完整 prefill 与分块 prefill 的末端 logits，覆盖窗口边界和 chunk 边界。分页管理细节见 <a href="/posts/paged-attention/">PagedAttention</a>。</p>
+<p>如果 88 层全做全局注意力，512K 上下文单请求就会吃掉 176 GiB；换成 25/63 混合布局后砍到 <strong>50.984 GiB</strong>，省了约 3.45 倍。更有意思的是看构成：50.984 GiB 里整整 50 GiB 来自那 25 层全局注意力，63 层局部窗口加起来连 1 GiB 都不到。所以在超长上下文下，再怎么把局部窗口压小，对总显存几乎已经没有油水可榨。</p>
+<p>放到 8 卡并行（TP=8）上，8 个 KV 头刚好每卡分 1 个，单请求 512K 的逻辑主干 KV 摊到每卡约 6.373 GiB（页块碎片、prefill workspace 和 MTP 缓存另算；如果 TP 超过 8，还得留意后端是不是在多卡间复制了 KV 头）。</p>
+<p>落地时有个很容易忽略的开关：vLLM 0.30.0 虽然实现了 hybrid KV allocator，但仍保留了“关掉 hybrid allocator、SWA 照样按全历史分配”的回退路径——这时候窗口 mask 照常生效、输出完全正确，显存却还是按 176 GiB 在涨。[5] 验收部署环境别光盯 <code>nvidia-smi</code>（推理引擎通常会预先占满显存池），而是固定请求数把 \(T\) 逐步拉长，看引擎内部报告的已用 KV 块数：全局层的块数应随 \(T\) 线性上涨，局部层超过 4,096 token 后必须横盘；再拿一次完整 prefill 和跨窗口边界的分块 prefill 对齐末端 logits，确认窗口淘汰没有写偏。分页管理细节见 <a href="/posts/paged-attention/">PagedAttention</a>。</p>
 <h2 id="halo">8. 跨卡 SWA：只传边界，还要正确合并 softmax</h2>
-<p>长序列训练可以把连续的 token 分片放在不同 GPU 上。一张卡的内部 Query 能在本地找到整个窗口；靠近分片起点的 Query，还需要前一张卡尾部的 K/V，这一段称为 halo。</p>
-<p>设每卡有 \(S\) 个 token，一个 Query 最多访问前面的 \(H\) 个位置。当 \(0&lt;H&lt;S\) 时，一张卡只需要前一分片的 \(H\) 个尾部位置。在发送和接收 halo 的同时，本地 attention 可以先运行：内部 Query 得到完整结果，边界 Query 得到本地部分的结果。</p>
-<p>边界 Query 的本地输出与远端输出，各自在自己的 Key 集合上做过 softmax。要把它们合起来，必须同时保留各自的归一化分母。</p>
-<p>令 \(o_l,o_h\) 分别为本地和 halo 的已归一化输出，\(\ell_l,\ell_h\) 为各自 logits 的 LSE。全局结果是</p>
+<p>长序列训练做 Context Parallel 时，一条序列会被切成连续分片摊到多张 GPU 上。对 SWA 层来说，分片靠后的内部 Query 往前看 4,096 个位置全在本卡内；唯独靠近分片开头的那一小段边界 Query，窗口跨到了前一张卡的尾巴上——那段需要跨卡搬过来的尾部 K/V 就叫 <strong>halo</strong>。</p>
+<p>假设每张卡分到 \(S\) 个 token，窗口往前最多看 \(H\) 个位置。只要 \(0&lt;H&lt;S\)，每张卡最多只需要向紧邻的前一张卡要最后 \(H\) 个 token 的 K/V，远比全序列通信轻得多。而且收发 halo 的同时本卡不用干等，可以先算本地 attention：内部 Query 直接出最终结果，边界 Query 则先算出本地这一半的局部结果。</p>
+<p>麻烦在合并这一步。边界 Query 的本地输出 \(o_l\) 和远端 halo 输出 \(o_h\)，各自只在自己的那批 Key 上做过 softmax，绝对不能直接相加，必须连同各自的分母一起重归一。用数值稳定的 log-sum-exp 记作 \(\ell_l,\ell_h\)，全局合并就是两行：</p>
 <p>$$
 \ell=\operatorname{logaddexp}(\ell_l,\ell_h),\qquad
 o=e^{\ell_l-\ell}o_l+e^{\ell_h-\ell}o_h.
 $$</p>
-<p>这两个系数表示各分片在完整 softmax 分母中占多少比例。指数权重大的分片，对最终输出贡献更大。</p>
+<p>系数 \(e^{\ell_l-\ell}\) 和 \(e^{\ell_h-\ell}\) 其实就是两个分片在全局 softmax 分母里各占多少份额，谁的指数权重更大，最终输出就更偏向谁。</p>
 
 <figure class="article-figure iq-figure" id="iq-halo">
   <h3>边界 query 怎样拼回跨卡窗口？</h3>
@@ -336,106 +330,100 @@ $$</p>
     <p class="iq-equation">最终输出 = (4/6) × 3 + (2/6) × 1 = <strong id="iq-halo-output">2.333</strong></p>
     <p class="iq-note">两个局部输出各自在自己的分区内归一化。合并时，用该分区占全局分母的比例重新加权。</p>
   </div>
-  <figcaption>真实实现用 log-sum-exp 合并统计量。局部计算与 halo 通信可以重叠；这张图展示依赖关系，实际加速取决于计算量与网络时间。</figcaption>
+  <figcaption>真实实现通过 log-sum-exp 稳定合并统计量，并让本地计算与邻卡 halo 通信重叠执行。</figcaption>
 </figure>
 
 
-<p>如果还包含一个零 Value sink，令 \(a_\star\) 为当前 Query 对 sink key 的 logit，可以在合并真实历史时只计入一次它的指数权重：</p>
+<p>把第 4 节的零值 sink 也叠进来时，有个特别容易写错的 bug：<strong>sink 只能进总分母一次</strong>。设当前 Query 的 sink logit 是 \(a_\star\)，正确做法是在合并真实历史的最后一步再把 \(e^{a_\star}\) 补进去：</p>
 <p>$$
-\ell=\log\left(e^{\ell_l}+e^{\ell_h}+e^{a_\star}\right),\qquad
+\ell=\log\!\left(e^{\ell_l}+e^{\ell_h}+e^{a_\star}\right),\qquad
 o=e^{\ell_l-\ell}o_l+e^{\ell_h-\ell}o_h.
 $$</p>
-<p>若每张卡的部分分母都已经包含同一个 sink，再直接累加分母，就会重复计算它。Sink 与 context parallel 的组合，适合用同一个小张量同时跑“完整 attention”和“分片后合并”，比较每头输出及 LSE。</p>
-<p>训练系统采用了这种通信与局部计算重叠的设计。实际收益由通信耗时、可重叠的本地计算和边界 Query 占比共同决定。部署时还需对应具体后端能力：所核对的公开 vLLM 插件版本关闭了 context parallel 和 cascade attention，使用该版本服务时应按其已经实现的执行路径规划并行。[1][3]</p>
+<p>要是每张卡算局部 attention 时各自把同一个 sink 算进分母，合并之后等于平白多塞了一遍 \(e^{a_\star}\)，输出整体会被压偏。</p>
+<p>这套“本地计算掩盖 halo 通信”的做法主要用在长序列训练里；切到推理部署时要注意后端支持边界——前面核对的公开 vLLM 插件版本默认关闭了 context parallel 和 cascade attention，排布推理并行方案时别把这两条路径算进可用前提里。[1][3]</p>
 <h2 id="mtp">9. 递归 MTP：一套小模块，连续起草多个 token</h2>
-<p>主干生成一个 token 后，通常要再次穿过 88 层才能生成下一个。MTP 让一个较小模块先连续起草几个候选，再由主干批量验证，争取用一次大模型前向推进多个位置。</p>
-<p>训练时使用两个独立的 MTP 层，为更远的未来 token 提供监督。后续将第一层适配为递归 drafter，使用同一套参数连续生成候选；递归阶段的 attention 窗口缩为 512。</p>
-<p>设主干已经处理到位置 \(t\)，最后一层状态为 \(h_t\)，并刚刚采样出下一个 token \(y_{t+1}\)。词嵌入记为 \(E\)。第一次起草将 \(h_t\) 与这个新 token 的 embedding 分别归一化、拼接，再投影到 MTP block 的输入：</p>
+<p>正常自回归解码时，每吐一个 token 都得把 88 层主干从头跑到尾。MTP 干的是投机解码的活：先用一个轻量小模块连着起草几个候选 token，再交给 88 层主干一次性批量验证，争取一次大模型前向多往前推好几步。</p>
+<p>训练阶段 IQuest-Q1 挂了两个独立的 MTP 层，用来给主干提供更远处的监督信号；到推理适配时，只把第一层拿出来改造成<strong>递归 drafter</strong>——反复复用同一套权重往后滚动起草，同时把它的局部注意力窗口压到 512，尽量把单步起草做轻。</p>
+<p>具体走一遍递归步骤：假设主干刚算到位置 \(t\)，拿到末层隐藏状态 \(h_t\) 并采样出了 \(y_{t+1}\)（词嵌入记作 \(E\)）。第一步起草把 \(h_t\) 和 \(E(y_{t+1})\) 各自归一化后拼在一起，经线性投影喂进 MTP block：</p>
 <p>$$
-u= W_{\rm merge}[N_h(h_t);N_e(E(y_{t+1}))],\qquad
-\hat h_{t+1}=\operatorname{MTP}(u).
+u= W_{\rm merge}[N_h(h_t);\,N_e(E(y_{t+1}))],\qquad
+\hat h_{t+1}=\operatorname{MTP}(u),
 $$</p>
-<p>随后从 \(\hat h_{t+1}\) 预测候选 \(\hat y_{t+2}\)。下一次起草把 \(\hat h_{t+1}\) 和 \(E(\hat y_{t+2})\) 送回同一个模块，继续预测 \(\hat y_{t+3}\)。固定的一套权重因此可以产生更长候选链。[1][6]</p>
-<p>发布 drafter 配置包含 7 个 draft slot。候选链对应的验证前向，还会产生末端的下一个 token 分布，因此要分别记录“起草几个候选”和“验证前向覆盖多少位置”。实际服务中的候选长度是可配置参数，最终能提交多少 token 由接受结果决定。</p>
-<p>假设起草 \(K\) 个候选，每一步在此前全部接受的条件下，接受概率近似为 \(a\)。考虑遇到拒绝时的修正 token，或全部接受后的额外 token，一轮平均推进量为</p>
+<p>再由 \(\hat h_{t+1}\) 预测候选 \(\hat y_{t+2}\)。下一步完全不换权重，直接把刚算出来的 \(\hat h_{t+1}\) 和 \(E(\hat y_{t+2})\) 塞回同一个模块，接着吐 \(\hat y_{t+3}\)。靠这套自反馈，固定一份参数就能拉出更长的草稿链。[1][6]</p>
+<p>发布的 drafter 配置留了 7 个 draft slot（实际服务时起草长度 \(K\) 可调；注意主干批量验证时除了核对这 \(K\) 个候选，还会顺带给出末端的下一个 token 分布）。假设在前面全部通过的条件下，每一步候选被接受的概率都是 \(a\)，算上拒绝时主干直接给出的修正 token（或全通过时多赚的 1 个额外 token），一轮平均能推进：</p>
 <p>$$
 \mathbb E[n]=1+a+a^2+\cdots+a^K.
 $$</p>
-<p>例如 \(K=7,a=0.8\)，平均约为 4.16 个 token。吞吐还取决于起草与验证时间。若单 token 主干耗时为 \(t_b\)，整个候选链耗时为 \(t_d\)，批量验证与调度合计为 \(t_v\)，理想化加速比为</p>
+<p>比如 \(K=7,a=0.8\) 时，平均一轮能走约 4.16 个 token。不过推进得多不等于一定更快，还得看起草和验证花了多少时间：记主干单 token 解码耗时 \(t_b\)、整条草稿链耗时 \(t_d\)、批量验证加调度耗时 \(t_v\)，有效加速比大致是</p>
 <p>$$
-\operatorname{speedup}\approx\frac{\mathbb E[n]t_b}{t_d+t_v}.
+\operatorname{speedup}\approx\frac{\mathbb E[n]\,t_b}{t_d+t_v}.
 $$</p>
-<p>这几个时间都应在目标 batch 和上下文长度下测量。候选越长，接受前缀可能增加，起草和验证也会更贵。</p>
-<p>缓存提交必须跟随接受前缀。Full attention 的新增 K/V、SWA 的窗口槽位、drafter 的状态各自记录已确认边界；验证失败时撤销未接受的位置。</p>
-<p>例如，一个容量为 4 的环形窗口保存 \([a,b,c,d]\)，暂时写入草稿 \([e,f]\) 时覆盖了 \(a,b\)。如果第一个候选 \(e\) 就被拒绝，仍然有效的历史应恢复为 \([a,b,c,d]\)。仅缩短长度，无法恢复已覆盖的字节。额外保留 lookahead 空间、把草稿写进临时页，或保存被覆盖内容，都能建立可回滚的状态。滑动缓存与投机 iterator 的接口讨论中，有过这类覆盖后无法 trim 的实际案例。[7]</p>
-<p>可以让 prompt 长度跨过窗口边界，强制接受 0 个、1 个和全部候选，再与逐 token 解码比较回滚后的条件分布。这项测试先确认状态正确，然后才比较性能。概率接受规则见<a href="/posts/speculative-decoding/">投机解码</a>。</p>
+<p>\(K\) 拉长能抬高分子，但同时也会推高 \(t_d\) 和 \(t_v\)，在低接受率或大 batch 下反而可能拖慢吞吐。</p>
+<p>真正最容易出 bug 的地方不在公式，而在 <strong>SWA 缓存遇上投机回滚</strong>。Full attention 的新增 K/V、SWA 的环形窗口、drafter 自身的状态都必须严格对齐“已确认的接受前缀”，一旦验证拒绝就得回滚。举个直观的反例：假如容量为 4 的环形窗口里正存着 \([a,b,c,d]\)，图省事直接把草稿 \([e,f]\) 写进去，结果把 \(a,b\) 覆盖掉了；万一第一个候选 \(e\) 就被拒绝，合法历史应该回到 \([a,b,c,d]\)，可这时候光把长度指针往回退已经救不回被抹掉的 \(a,b\) 了。所以凡是支持投机解码的滑动缓存，必须预留 lookahead 槽位、把草稿先写进临时页，或者备份被覆盖的旧槽——开源社区在滑动缓存与投机解码对接时就踩过这种“覆盖后无法 trim”的真实坑。[7] 做上线校验时，把 prompt 长度卡在窗口边界附近，分别强制接受 0 个、1 个和全部候选，再拿回滚后的输出分布去和逐 token 解码对齐，只要有一步对不上就能立刻抓出状态泄漏。投机采样的概率接受规则见<a href="/posts/speculative-decoding/">投机解码</a>。</p>
 <h2 id="training">10. Muon 与 μP：把小模型找到的尺度迁移过来</h2>
-<p>残差结构负责控制前向状态，优化器和参数化负责控制每次权重更新。IQuest-Q1 对主要矩阵使用 Muon；embedding、LM head、Norm 和 router 使用 Adam。Muon 对动量矩阵做近似正交化，再按矩阵形状校准更新尺度。</p>
-<p>设矩阵尺寸为 \(m\times n\)，正交化后的更新为 \(U\)，其采用的尺度为</p>
+<p>Stable SplitNorm 管住了前向激活的尺度，剩下的问题是怎么让反向的权重更新同样不失控。IQuest-Q1 给主体二维矩阵配了 Muon 优化器，embedding、LM head、Norm 和 MoE router 则继续用 Adam。Muon 的核心操作是对动量矩阵做近似正交化得到 \(U\)，再按矩阵长边做一次形状校准：</p>
 <p>$$
-\Delta W\propto0.2\sqrt{\max(m,n)}\,U.
+\Delta W\propto0.2\sqrt{\max(m,n)}\,U,
 $$</p>
-<p>形状因子让不同尺寸矩阵的更新 RMS 更容易对齐。μP 则规定宽度和深度变化时，各模块的初始化与学习率怎样跟着改变。将隐藏宽度记为 \(d\)、深度记为 \(L\)，这一训练配方的线性层学习率随 \(d^{-1/2}L^{-1/4}\) 缩放，LM head 随 \(d^{-1}\) 缩放；两条残差分支还使用随 \(L^{-1/2}\) 变化的输出尺度，attention 的尺度并入输出 RMSNorm。[1]</p>
-<p>这些是跨模型尺寸的缩放关系。落到一个已发布 checkpoint，具体常数由它的参数和配置给出。要复现实验，应同时保存 base shape、各参数组学习率、初始化方式与分支 scale，才能重建一次更新的大小。更完整的推导见 <a href="/posts/pretraining-mup/">μP 与超参数迁移</a>和<a href="/posts/optimizers/">从 SGD 到 Muon</a>。</p>
-<p>训练稳定性还可以用两个学习率来观察：固定预算下效果最好的 \(\eta_{\rm opt}\)，以及搜索中仍能稳定训练的最大 \(\eta_{\rm safe}\)。两者的对数比</p>
+<p>让不同尺寸的矩阵每一步的更新 RMS 落在同一个量级上。</p>
+<p>为了让小模型上调好的超参能直接搬到 320B 规模，这套配方叠加了 μP 缩放规则。记隐藏宽度为 \(d\)、层数为 \(L\)：线性层学习率按 \(d^{-1/2}L^{-1/4}\) 缩，LM head 按 \(d^{-1}\) 缩；两条残差分支的输出系数则按 \(L^{-1/2}\) 缩（attention 分支的缩放并进了输出 RMSNorm，FFN 分支就是第 2 节看到的 <code>ffn_out_scale</code>）。[1] 完整推导见 <a href="/posts/pretraining-mup/">μP 与超参数迁移</a>和<a href="/posts/optimizers/">从 SGD 到 Muon</a>。</p>
+<p>衡量一套配方到底稳不稳，光看“没训炸”不够，还得看最优学习率离失稳边界有多远。记固定算力预算下效果最好的学习率为 \(\eta_{\rm opt}\)，训练尚能保持稳定的最大上限为 \(\eta_{\rm safe}\)，两者的对数比</p>
 <p>$$
 H=\log\frac{\eta_{\rm safe}}{\eta_{\rm opt}}
 $$</p>
-<p>描述有效学习率附近还剩多少稳定空间。若 \(H\) 较大，调参和扩大模型时拥有更多余量；“能够跑完”之外，还要观察是否在高效的学习率附近训练。</p>
-<p>在相同数据、达到相同训练 loss 的对照中，这套架构与训练配方相对 Qwen3-MoE-style 基线取得约 1.93 倍的计算效率，对应约 52% 的训练 FLOPs。这个数字描述整套配方的联合结果；分配给 Norm、优化器或其他组件的贡献，需要进一步的单项消融。[1]</p>
+<p>就是稳定裕度：\(H\) 越宽，放大模型时越不容易稍微踩高一点学习率就发散。在相同数据、追平相同训练 loss 的受控对照里，整套架构加训练配方相比 Qwen3-MoE-style 基线拿到了约 <strong>1.93 倍</strong>的计算效率（训练 FLOPs 降到约 52%）——这是 Stable SplitNorm、混合注意力和 Muon+μP 协同起效的综合结果。[1]</p>
 <h2 id="agent">11. 架构怎样接到 CLI 后训练</h2>
-<p>预训练与中训练合计使用 29T token，上下文训练经过 32K、128K、512K 的阶段扩展。代码与工具轨迹带来一种特别的监督结构：模型写出的动作、工具返回的观察、用户指令，虽然都进入上下文，却可以使用不同的 loss mask。</p>
-<p>后训练先建立基本的 CLI 交互能力，再在不同任务、harness 和版本上学习。一个可重复评测单元包括任务、工具协议、环境、harness 版本与 verifier。模型在某个工具格式上表现变差时，应先固定这些条件，定位是能力变化、序列化变化，还是执行环境变化。</p>
-<p>多教师 on-policy distillation 使用学生自己生成的轨迹，再让领域教师评价学生选择的 token。设学生在采样时给该 token 的概率为 \(p_k\)，对应教师概率为 \(q\)，蒸馏信号可以写成</p>
+<p>模型在预训练和中训练阶段一共吃进了 29T token，上下文长度沿 32K → 128K → 512K 三步拉上去。写代码和调工具的轨迹跟普通文本有个关键区别：用户指令、模型发出的命令、终端吐回来的观察全都拼在同一条上下文里，但算损失时可以通过 loss mask 精准控制——只对模型自己该负责的动作算梯度，而把环境输出当纯粹的条件上下文。</p>
+<p>进入后训练，先搭起基础的 CLI 交互能力，再把四个不同领域的完整教师模型（别和主干 MoE 里的 256 个单层 FFN 专家混为一谈）汇聚到同一个学生身上。汇聚靠的是<strong>多教师 on-policy distillation</strong>：让学生自己跑轨迹，再让对应领域的教师给学生采出来的每个 token 打分。设学生采样时给该 token 的概率是 \(p_k\)，教师给的概率是 \(q\)，蒸馏信号写作：</p>
 <p>$$
 \tilde a=\operatorname{clip}(\log q-\log p_k,-c,c),
 $$</p>
-<p>其中 \(c&gt;0\) 控制信号幅度。若教师给某 token 的概率为 0.3，学生为 0.1，未裁剪信号为 \(\log3&gt;0\)，会提高学生对这一选择的倾向。采样概率、轨迹和 advantage 在这次更新中保持固定，梯度作用于当前学生的 log-probability。</p>
-<p>这里的四个领域教师是完整模型，分别提供不同任务能力；主干 MoE 中的 256 个专家则是单层 FFN 模块。教师信号整合之后，还可以在共同参考 checkpoint 上组合参数增量，并校准全局范数。两种能力整合方式分别沿着“学习分布”和“合并参数”进行，评测都要回到固定任务与工具环境。[1]</p>
+<p>其中 \(c&gt;0\) 用来截断极端幅值。举个例子：教师给某个 token 的概率是 0.3、学生只有 0.1，裁剪前的 \(\log3&gt;0\) 就会推高学生选它的概率；反之则压低。更新时把采样轨迹、旧概率 \(p_k\) 和 \(\tilde a\) 当成固定常量，只对当前学生的 log-probability 求梯度。</p>
+<p>在线蒸馏之后，还可以把几个从同一参考 checkpoint 分叉出来的模型增量做参数合并，并重新校准全局范数。不过落到 coding agent 的工程实践里，模型在某套工具协议上掉点，很多时候未必是权重退化——任务定义、工具序列化格式、沙箱环境、harness 版本和 verifier 只要动了其中一样，分数就可能大变，排查前得先把这五样钉死。[1]</p>
 <h2 id="exercises">12. 计算与诊断练习</h2>
 <details>
 <summary>练习一：512K 的混合 KV，以及窗口再缩一半</summary>
 <p>单请求、BF16、8 个 KV 头、头维度 128。先求 25 层 full 与 63 层 SWA 的总缓存，再把 SWA 窗口从 4,096 改为 2,048。</p>
-<p>每层每 token 为 4,096 B。全局部分为 50 GiB；局部部分为 \(63\times4,096\times4,096/2^{30}=0.984375\) GiB，合计 50.984375 GiB。窗口减半后局部为 0.4921875 GiB，总量为 50.4921875 GiB，只降低约 0.97%。在这个长度上，全局层决定容量的大头。</p>
+<p>每层每 token 占 4,096 B。全局部分为 50 GiB，局部部分为 \(63\times4{,}096\times4{,}096/2^{30}=0.984375\) GiB，合计 50.984375 GiB。把窗口砍半后，局部降到 0.4921875 GiB，总量变成 50.4921875 GiB，总共只省下约 0.97%——在 512K 长度下，大头已经被 25 层全局注意力吃死了。</p>
 </details>
 
 <details>
 <summary>练习二：零 Value 的 sink 为什么能把输出减半</summary>
 <p>真实历史的指数权重为 \([2,1,1]\)，Value 为 \([1,3,-1]\)，sink 的指数权重为 4。</p>
-<p>真实历史的加权分子为 \(2\times1+1\times3-1=4\)，原分母为 4，原输出为 1。加入 sink 后分母为 8，输出为 0.5。Sink 获得 50% 概率；其余三个位置总共获得 50%。也可用 \(\sigma(\log4-\log4)=0.5\) 验证。</p>
+<p>真实历史的加权分子是 \(2\times1+1\times3-1=4\)，原分母也是 4，原输出为 1。加入指数权重为 4 的零值 sink 后，分子不变、分母翻倍成 8，输出直接腰斩到 0.5（sink 拿走 50% 概率，其余三个位置合分剩下 50%）。套标量门公式也能一眼验算：\(\sigma(\log4-\log4)=0.5\)。</p>
 </details>
 
 <details>
 <summary>练习三：两个 GPU 的 attention 输出应该怎样合并</summary>
 <p>本地两个 Key 的指数权重为 \([1,3]\)、Value 为 \([0,4]\)；远端一个 Key 的指数权重为 2、Value 为 1。</p>
-<p>本地分母为 4，归一化输出为 3；远端分母为 2，输出为 1。完整输出是 \((4\times3+2\times1)/(4+2)=7/3\)。若加入指数权重为 2 的零 Value sink，输出为 \(14/(6+2)=1.75\)。每个分片都重复加入 sink 会把总分母变成 10，得到错误的 1.4。</p>
+<p>本地分母为 4、局部输出为 3；远端分母为 2、局部输出为 1。按分母份额合并，完整输出是 \((4\times3+2\times1)/(4+2)=7/3\)。再加入一个指数权重为 2 的零值 sink，正确结果是 \(14/(6+2)=1.75\)；如果两个分片各自提前把同一个 sink 算进分母，合并时总分母会被撑成 10，输出就错成 1.4。</p>
 </details>
 
 <details>
 <summary>练习四：更长的草稿链能带来多少推进</summary>
 <p>起草 7 个 token，每一步条件接受率均为 0.8。求平均推进量；再把接受率改为 0.3。</p>
-<p>使用有限等比数列：\(\mathbb E[n]=(1-a^8)/(1-a)\)。当 \(a=0.8\) 时约为 4.161；当 \(a=0.3\) 时约为 1.428。起草与验证耗时也要计入，低接受率下应比较更短候选链的实际吞吐。</p>
+<p>套有限等比数列求和公式：\(\mathbb E[n]=(1-a^8)/(1-a)\)。\(a=0.8\) 时平均推进约 4.161 个 token；但接受率跌到 \(a=0.3\) 时就只剩 1.428 个——草稿画了 7 步却几乎白画，算上起草和验证耗时反而可能拖慢吞吐，这时候就该缩短草稿链。</p>
 </details>
 
 <details>
 <summary>练习五：模型结果变了，先检查哪个缩放</summary>
 <p>普通 attention 的 FP8 输出通过了参考检查，增加 sink 后误差明显。应检查哪些张量？</p>
-<p>保留同一组 Query、Key 和 mask，分别比较真实历史 LSE、sink logit 与最终 sigmoid gate。核对 Query 的反量化 scale、GQA 的头到组映射、sink key 的 dtype，以及 LSE 的对数约定。若普通输出和 LSE 一致而 sink logit 不一致，优先定位旁路点积；再用显式追加零 Value 的 dense attention 验证修复。</p>
+<p>固定同一组 Query、Key 和 mask，逐项对比真实历史的 LSE、旁路算出的 sink logit 和最终的 sigmoid 门。如果普通输出和 LSE 都吻合、唯独 sink logit 偏了，问题八成出在旁路点积上：重点查 Query 有没有乘回 FP8 反量化 scale、GQA 下 scale 按头还是按组索引、sink key 的 dtype 对不对，以及 LSE 用的是自然对数还是以 2 为底。修完后拿“显式拼一个零 Value 槽”的 dense attention 当真值验一遍。</p>
 </details>
 
 <details>
 <summary>练习六：Stable SplitNorm 的残差接错了会怎样</summary>
 <p>将一个普通 block 的 attention 残差从 \(z=N(x)\) 改成原输入 \(x\)。设输入在同一方向放大 10 倍，其他权重固定，会观察到什么？</p>
-<p>忽略 \(\epsilon\) 时，\(N(10x)=N(x)\)，因此正确普通 block 的归一化入口与 attention 分支基本保持不变。若残差直接使用 \(10x\)，输出会多出随输入尺度变化的分量。这个实验检查前向语义；深层训练的收敛结果需要训练实验另行测量。</p>
+<p>忽略 \(\epsilon\) 时，RMSNorm 满足尺度不变性 \(N(10x)=N(x)\)，所以正确的普通 block 里归一化入口 \(z\) 和 attention 分支的输出几乎纹丝不动。但如果把残差错接回原输入 \(x\)，残差分支会跟着放大 10 倍，输出里立刻混进一大块随输入幅值漂移的分量，直接破坏了 SplitNorm 在每个 block 入口重置主流尺度的本意。</p>
 </details>
 
 <h2 id="lab">13. 在 CPU 上把关键等式跑一遍</h2>
-<p>下载 <a href="./lab.py">lab.py</a>，安装 NumPy 后运行：</p>
+<p>下载 <a href="./lab.py">lab.py</a>，装好 NumPy 后直接跑：</p>
 <pre><code class="language-bash">python3 -m pip install numpy
 python3 lab.py
 </code></pre>
-<p>实验用小型确定性张量验证四件事：显式追加 sink 与 LSE 缩放相等；分片合并与完整 attention 相等；25/63 层布局得到正确 KV 字节数；普通 block 的残差确实从归一化后的状态出发。它还展示重复计入 sink 和直接相加部分输出造成的误差。</p>
-<p>修改窗口大小、sink 分数或输入幅度，先写出预期变化，再运行验证。将这些断言迁移到真实 kernel 时，继续加入不同 mask、序列边界、低精度 scale 和非连续 layout。这样从架构公式到部署实现，每一步都有可比较的中间结果。</p>
+<p>脚本用几组确定性小张量在 CPU 上把全篇最核心的四条等式验了一遍：显式拼接零值 sink 和 LSE 标量门完全等价（包括整行被 mask 和 \(\pm1000\) 极端 logits）；三段分片合并与完整 attention 对齐，并顺手演示直接相加局部输出或重复计入 sink 会错多少；25/63 层混合布局的 KV 字节账；以及普通 Stable SplitNorm block 残差接在 \(z\) 上和错接在 \(x\) 上的差异。</p>
+<p>可以试着改一改脚本里的窗口大小、sink 分数或输入幅值，先心算一遍再对照输出。真要往自定义 GPU kernel 移植时，把这几条断言加上不同 mask、序列边界、FP8 scale 和非连续布局，就能当现成的回归单测用。</p>
 <h2 id="refs">参考与延伸阅读</h2>
 <ol>
 <li><a href="https://arxiv.org/abs/2610.30949v1">IQuest-Q1 技术报告，arXiv:2610.30949v1</a>，2026-10-22。§2、§3.2 与附录 A 给出架构、训练尺度、halo 合并及递归 MTP；§4 给出后训练流程。训练计算效率来自图 4 的受控对照。</li>
@@ -443,8 +431,8 @@ python3 lab.py
 <li><a href="https://github.com/IQuestLab/vllm-iquest-q1/tree/cf13cab2406112afc5638c4c2352cb9fe96cf14b">官方 vLLM 插件，固定源码版本</a>：<a href="https://github.com/IQuestLab/vllm-iquest-q1/blob/cf13cab2406112afc5638c4c2352cb9fe96cf14b/src/vllm_iquest_q1/model.py">block 与模型实现</a>，包含首层、普通层与分支缩放；<a href="https://github.com/IQuestLab/vllm-iquest-q1/blob/cf13cab2406112afc5638c4c2352cb9fe96cf14b/src/vllm_iquest_q1/attention.py">attention 实现</a>及<a href="https://github.com/IQuestLab/vllm-iquest-q1/blob/cf13cab2406112afc5638c4c2352cb9fe96cf14b/tests/test_sink_attention.py">数值测试</a>包含 sink、FP8 scale 与并行支持条件。</li>
 <li><a href="https://github.com/sgl-project/sglang/pull/41590">SGLang 的 IQuest-Q1 支持 PR</a>。关注 query-aware sink 与 LSE 输出的结合方式，以及分离的 draft model。</li>
 <li><a href="https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager/">vLLM Hybrid KV Cache Manager</a>及 <a href="https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/kv_cache_interface.py">v0.30.0 缓存规格源码</a>。混合 attention 的缓存分组、窗口回收与物理缓存池约束。</li>
-<li><a href="https://huggingface.co/IQuestLab/IQuest-Q1/blob/5c21b0630586ef77d38cff1094b8cf37a417fcd8/mtp/config.json">官方递归 drafter 配置</a>及<a href="https://github.com/IQuestLab/vllm-iquest-q1/blob/cf13cab2406112afc5638c4c2352cb9fe96cf14b/src/vllm_iquest_q1/mtp_recursive.py">模块实现</a>。部署的 draft slot、窗口与精度配置；实际起草长度由服务参数确定。</li>
-<li><a href="https://github.com/ml-explore/mlx-swift-lm/issues/424">mlx-swift-lm #424：滑动缓存与 speculative trim 的接口问题</a>，2026-07。用于解释环形覆盖与回滚的通用机制；IQuest-Q1 的运行路径应通过自身回滚测试验证。<a href="https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/core/single_type_kv_cache_manager.py">vLLM 缓存管理源码</a>提供已分配草稿块与前缀状态管理的实现参考。</li>
+<li><a href="https://huggingface.co/IQuestLab/IQuest-Q1/blob/5c21b0630586ef77d38cff1094b8cf37a417fcd8/mtp/config.json">官方递归 drafter 配置</a>及<a href="https://github.com/IQuestLab/vllm-iquest-q1/blob/cf13cab2406112afc5638c4c2352cb9fe96cf14b/src/vllm_iquest_q1/mtp_recursive.py">模块实现</a>。包含部署的 draft slot、512 窗口与精度配置。</li>
+<li><a href="https://github.com/ml-explore/mlx-swift-lm/issues/424">mlx-swift-lm #424：滑动缓存与 speculative trim 的接口问题</a>，2026-07。展示环形覆盖后无法直接回退的实际案例；<a href="https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/core/single_type_kv_cache_manager.py">vLLM 缓存管理源码</a>则提供了草稿块与已确认前缀状态管理的实现参考。</li>
 </ol>
 <p>相关站内文章：<a href="/posts/qwen3-next/">Qwen3-Next</a>、<a href="/posts/deepseek-v4/">DeepSeek-V4</a>、<a href="/posts/scaling-context-parallel/">上下文并行</a>、<a href="/posts/model-merging/">模型合并</a>。</p></article>
 <nav class="series-pager" data-series="reports"></nav></main>
@@ -453,7 +441,7 @@ python3 lab.py
 <script src="/assets/article-steps.js?v=1c7283b439be"></script>
 <script src="/posts/iquest-q1/figures.js?v=1b25679846f5"></script>
 <script src="/assets/series.js?v=5467d14ac48a"></script>
-<script src="/assets/post-links.js?v=4bc4201f8026"></script>
+<script src="/assets/post-links.js?v=31e98915d9fb"></script>
 <script src="/assets/posts.js?v=187e642e65a0"></script>
 <script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

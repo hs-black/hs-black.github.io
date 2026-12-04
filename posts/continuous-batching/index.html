@@ -19,51 +19,63 @@
 @media(prefers-reduced-motion:reduce){.engine-fill{transition:none}}
 </style></head><body><header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>Continuous batching：每一轮重新组队</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="systems"></nav><article class="prose">
-<p>一台推理服务器正在同时处理三个请求。A 只想生成一句话，B 要写一段代码，C 要总结一份长文。A 结束之后，GPU 可以立刻接纳 D；B 和 C 已经写入的历史仍留在各自的 KV cache 中。这样，每一轮前向都有自己的请求名单，短请求释放的位置能马上用于新工作。这就是 continuous batching。</p>
-<p>实现这一点需要把生成循环拆开：保存每条请求的状态，只执行本轮选中的输入，提交新输出，再重新调度。<a href="/posts/kv-cache/">KV cache</a> 让请求可以暂停在两个 token 之间；<a href="/posts/paged-attention/">分页缓存</a>让不同长度的历史能够共同使用显存池。调度器决定下一轮给谁多少计算位置。</p>
+<p>想象一台推理服务器同时接了三个请求：A 只要一句话，B 要写一段代码，C 要总结一篇长文。如果像传统 static batching 那样把它们绑死在同一个 batch 里，A 早就写完了，占着的位置却得干等到 C 结束才能腾出来。<strong>Continuous batching</strong> 把调度粒度从「整条请求」拆到「每一轮前向」：A 一结束，空出来的位置立刻就能塞进新来的 D，而 B 和 C 算好的历史原封不动留在各自的 KV cache 里。每一轮前向都重新组队，短请求不再白白陪跑。</p>
+<p>要做到每一轮重新组队，推理引擎得把生成循环拆成状态机：单独维护每条请求的进度，每轮只拼出被选中那批请求的输入跑一次前向，写回新采样的 token，再回到调度器重新挑人。<a href="/posts/kv-cache/">KV cache</a> 让请求可以随时停在任意两个 token 之间、不用从头重算，<a href="/posts/paged-attention/">分页缓存</a>则让长短不一的历史共享同一片显存池。底座打好之后，剩下的核心问题就落在了调度器身上：下一轮到底把计算名额分给谁、分多少。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#iteration">一轮里究竟调度什么</a></li><li><a href="#timeline">从三条请求手算一次调度</a></li><li><a href="#latency">把首字等待与逐字停顿分开算</a></li><li><a href="#chunked">Chunked prefill 为什么能减少长停顿</a></li><li><a href="#admission">计算位置够用，缓存也要有地方写</a></li><li><a href="#engineering">怎样定位真实服务中的长尾</a></li><li><a href="#exercises">练习：核对时间与容量</a></li><li><a href="#lab">运行确定性的调度实验</a></li></ol></nav><h2 id="iteration">一轮里究竟调度什么</h2>
-<p>一个普通 decode 请求本轮带来一个新输入 token。一个尚未读完 prompt 的请求可以带来一段输入。记本轮 prefill token 数为 \(\htmlData{symbol=p}{P}\)，decode 请求数为 \(\htmlData{symbol=d}{D}\)，模型实际处理的 token 行数是 \(P+D\)。所有请求共享权重矩阵乘法，各自用请求 ID、位置和页表找到历史。</p>
-<p>服务通常同时限制一轮的 token 数、活动请求数和 KV 占用。设 token 预算为 \(\htmlData{symbol=b}{B}\)，则 \(P+D\le B\)。若本轮已有 48 条 decode 请求、预算为 256，就还有 208 个位置可以用于 prefill。一个 2000-token prompt 可以先处理其中 208 个，剩下部分留到后续迭代。</p>
-<p>输入行数相同，执行时间仍会随形状变化。decode 要读取已经积累的历史，prefill 的多个 query 则能复用权重与部分数据。调度时需要用 token 数约束工作量，再用实际测量建立 \(T(P,D,S)\)：这里 \(S\) 表示历史长度分布，\(T\) 表示这一轮的墙钟时间。</p>
+<p>在一轮前向里，不同请求塞进来的工作量长得不一样：已经进入生成阶段的 decode 请求，每条只贡献 1 个新 token；还没读完 prompt 的 prefill 请求，则可以一次塞进来一整段 token。记本轮的 prefill token 总数为 \(\htmlData{symbol=p}{P}\)，decode 请求数为 \(\htmlData{symbol=d}{D}\)，那么模型这一轮实际要跑的输入行数就是 \(P+D\)。在线性层（QKV 投影、FFN）里，这些 token 会拼成一张大矩阵共享一次权重乘法；到了注意力层，每条请求再按各自的请求 ID、位置编号和页表，去显存里找自己的历史 KV。</p>
+<p>既然一轮的计算量直接挂钩输入 token 总数，推理服务通常会给每一轮设一个 <strong>token 预算</strong> \(\htmlData{symbol=b}{B}\)（同时也会卡活动请求数和 KV 显存占用），要求</p>
+$$P + D \le B.$$
+<p>打个比方，预算 \(B=256\)，本轮已经有 48 条 decode 请求要推进，那就还剩 208 个名额可以分给 prefill。哪怕新来了一条 2000 token 的长 prompt，也不用一口气吃下，先切出前 208 个 token 算完，剩下的留给后面几轮慢慢消化。</p>
+<p>不过，同样是 \(P+D=256\)，全做 prefill 和全做 decode 的耗时差得很远。原因出在注意力层：decode 每推进一步都要把整段历史 KV 从显存搬出来读一遍，吃的是带宽；prefill 的一大批 query 则能复用权重与前缀数据，算力利用率高得多。因此，调度器先用预算 \(B\) 兜住每轮的 token 总量，但要准确预估一轮的墙钟时间 \(T(P, D, S)\)，还是得把活跃请求的历史长度分布 \(S\) 一起放进目标硬件里实测。</p>
 <h2 id="timeline">从三条请求手算一次调度</h2>
-<p>用一个确定的算例观察循环。A 在 0 ms 到达，prompt 长 6、输出长 3；B 在 2 ms 到达，prompt 长 2、输出长 2；C 在 6 ms 到达，prompt 长 3、输出长 2。每轮优先安排 decode，然后按到达顺序填入 prefill，token 预算为 4。轮内到达的请求在下一轮开始时加入。</p>
-<p>为便于逐项核算，设执行时间为 \(T=2+0.5P+D\) ms：2 ms 是固定成本，每个 prefill 位置增加 0.5 ms，每个 decode 位置增加 1 ms。完成最后一段 prefill 后就能采样第一个输出；之后每个 decode 步再产生一个输出。</p>
+<p>光看符号容易发虚，不如拿三条具体请求把调度循环从头算一遍：</p>
+<ul>
+<li><strong>A</strong>：0 ms 到达，prompt 长 6，需输出 3 个 token；</li>
+<li><strong>B</strong>：2 ms 到达，prompt 长 2，需输出 2 个 token；</li>
+<li><strong>C</strong>：6 ms 到达，prompt 长 3，需输出 2 个 token。</li>
+</ul>
+<p>调度规则定得简单直接：每轮预算 \(B=4\)，优先安排 decode，剩下的名额按到达先后分给 prefill；如果在某轮跑到一半时有新请求进来，就等下一轮开头再入场。为了方便手算，设每轮的执行时间为</p>
+$$T = 2 + 0.5P + D\ \text{ms},$$
+<p>其中 2 ms 是每轮固定的调度与 kernel 启动开销，每个 prefill token 算 0.5 ms，每个 decode token 算 1 ms。注意一个细节：请求跑完最后一段 prefill 时，模型已经给出了下一个词的概率分布，所以<strong>首 token 就在这一轮直接采样出来</strong>，之后每走一轮 decode 再吐出一个新 token。</p>
 <figure class="engine-figure" id="schedule-demo"><h3>请求怎样在轮次之间加入、完成和离开</h3><div class="figure-scroll"><table><thead><tr><th>时间 / ms</th><th>Prefill</th><th>Decode</th><th>新输出</th></tr></thead><tbody id="schedule-rows"></tbody></table></div><div class="engine-readout" id="schedule-state"></div></figure>
-<p>第一轮 0→4 ms 只处理 A 的前 4 个 prompt token；第二轮 4→8 ms 处理 A 的剩余 2 个与 B 的 2 个，两个请求都在 8 ms 产出首 token。第三轮 A、B 各带一个 decode 输入，占用 2 个位置，C 用剩下 2 个位置读取 prompt，耗时 \(2+0.5\times2+2=5\) ms。到 13 ms，B 已完成，可以释放缓存。</p>
-<p>第四轮用 3.5 ms 完成 A 的最后一个输出和 C 的最后一段 prefill；第五轮只推进 C，耗时 3 ms。整段工作在 19.5 ms 完成，产出 7 个 token，总输出吞吐为 \(7/0.0195\approx358.97\) token/s。</p>
+<p>顺着时间轴走一遍，就能看清 continuous batching 是怎么「见缝插针」的：第一轮（0 → 4 ms）场上只有 A，先把它的前 4 个 prompt token 消化掉；B 在 2 ms 到达，只能等 4 ms 换轮。第二轮（4 → 8 ms）把 A 剩下的 2 个和 B 的 2 个 prompt token 凑满预算，这一轮一结束，两条请求同时在 8 ms 吐出各自的首 token。</p>
+<p>第三轮（8 → 13 ms）开始出现混合批次：A 和 B 各占 1 个 decode 名额，6 ms 到达的 C 顺手吃掉剩下的 2 个名额做 prefill，整轮耗时 \(2 + 0.5\times2 + 2 = 5\) ms。到 13 ms，B 的 2 个输出全部写完，立刻离场并释放 KV cache——完全不用陪 A 和 C 走到最后。第四轮（13 → 16.5 ms）用 3.5 ms 送走 A 的最后一个输出，顺带完成 C 的最后 1 个 prompt token 并采样出 C 的首 token；第五轮（16.5 → 19.5 ms）只剩 C 独自跑完最后一个 decode，耗时 3 ms。整批活在 19.5 ms 全部收工，总共吐出 7 个 token，总输出吞吐为 \(7 / 0.0195 \approx 358.97\) token/s。</p>
 <h2 id="latency">把首字等待与逐字停顿分开算</h2>
-<p>对请求 \(r\)，记到达时刻为 \(a_r\)，第 \(i\) 个输出时刻为 \(t_{r,i}\)。首 token 延迟为 \(\mathrm{TTFT}_r=t_{r,1}-a_r\)，相邻输出间隔为 \(\mathrm{ITL}_{r,i}=t_{r,i}-t_{r,i-1}\)。一个请求的平均 ITL 给出其 decode 阶段的平均 TPOT。</p>
-<p>上例中 A 的 TTFT 为 8 ms，后续 ITL 为 5、3.5 ms；B 在 2 ms 才到达，因此 TTFT 为 6 ms；C 的 TTFT 为 \(16.5-6=10.5\) ms。相同服务器吞吐可以对应完全不同的等待体验。长 prompt 夹进一轮时，会延长这一轮全部活动 decode 请求的输出间隔。</p>
-<figure class="engine-figure" id="budget-demo"><h3>改变一轮预算，观察首 token 与吞吐的共同变化</h3><div class="engine-controls"><label>Token 预算 <input id="budget-input" type="range" min="1" max="10" value="4"><output id="budget-value">4</output></label></div><div class="engine-readout" id="budget-result"></div><div class="figure-scroll"><table><thead><tr><th>请求</th><th>输出时刻 / ms</th><th>TTFT / ms</th></tr></thead><tbody id="budget-rows"></tbody></table></div><figcaption>请求和成本公式固定，滑块只改变每轮允许处理的位置数。</figcaption></figure>
+<p>评估推理延迟时，只看「整条请求耗时多久」是不够的，因为用户感知到的是两件不同的事：<strong>多久看到第一个字</strong>，以及<strong>后面的字吐得顺不顺</strong>。对请求 \(r\)，记到达时刻为 \(a_r\)，第 \(i\) 个输出 token 的产出时刻为 \(t_{r,i}\)，拆出两个指标：</p>
+$$\mathrm{TTFT}_r = t_{r,1} - a_r, \qquad \mathrm{ITL}_{r,i} = t_{r,i} - t_{r,i-1}.$$
+<p>首字延迟 <strong>TTFT</strong>（Time to First Token）反映排队加上 prefill 的等待；相邻输出之间的间隔 <strong>ITL</strong>（Inter-Token Latency）反映生成阶段的卡顿感，把一条请求的所有 ITL 取平均，就是常说的 <strong>TPOT</strong>（Time Per Output Token）。</p>
+<p>代回刚才的算例：A 在 0 ms 到达，TTFT 是 8 ms，后面两个输出的 ITL 分别是 5 ms 和 3.5 ms；B 在 2 ms 到达、8 ms 出首字，TTFT 是 6 ms；C 在 6 ms 到达、16.5 ms 才出首字，TTFT 是 \(16.5 - 6 = 10.5\) ms。留意第三轮发生的事：把 C 的 2 个 prefill token 夹进来之后，A 和 B 这一步的 ITL 就被拉长到了 5 ms——只要有一段较长的 prefill 塞进当前轮次，这一轮里<strong>所有</strong>正在 decode 的请求都得跟着多等。拖动下面的滑块改一改每轮预算，就能直接看到吞吐和每条请求的等待时间是怎么互相拉扯的。</p>
+<figure class="engine-figure" id="budget-demo"><h3>改变一轮预算，观察首 token 与吞吐的共同变化</h3><div class="engine-controls"><label>Token 预算 <input id="budget-input" type="range" min="1" max="10" value="4"><output id="budget-value">4</output></label></div><div class="engine-readout" id="budget-result"></div><div class="figure-scroll"><table><thead><tr><th>请求</th><th>输出时刻 / ms</th><th>TTFT / ms</th></tr></thead><tbody id="budget-rows"></tbody></table></div><figcaption>三条请求与耗时公式保持不变，滑块只调整每轮的 token 预算 \(B\)。</figcaption></figure>
 <h2 id="chunked">Chunked prefill 为什么能减少长停顿</h2>
-<p>如果一次送入几千个 prompt token，这次前向结束前，已经运行的 decode 请求都要等待。把 prompt 切成较短的 chunk，就能在两个 chunk 之间再次推进已有请求。每一段仍使用全局位置：已处理 512 个 token 后，新 chunk 的第一个位置为 512；它能读取前面已写入的 KV，随后按因果关系读取当前 chunk。</p>
-<p>chunk 太短时，固定调度成本、kernel 启动和较小矩阵的执行效率会影响 prefill 吞吐。chunk 较长时，首 token 计算可能更快完成，已有请求的 ITL 却可能变长。因此应固定请求到达轨迹、输入输出长度与硬件，扫描预算，记录 p50/p95 TTFT、ITL 和满足延迟目标的吞吐。预算取值应由这些曲线决定。</p>
-<p>在 vLLM 的 V1 调优接口中，<code>max_num_batched_tokens</code> 控制迭代 token 预算，<code>max_num_seqs</code> 控制请求数量，<code>max_model_len</code> 控制单请求的长度上限。把长 prompt 切成多轮后，它仍然占用原来的位置编号和上下文范围；排查超长输入时，应同时查看输入 token 数与输出预留量。</p>
+<p>如果没有预算上限、一口气把几千个 prompt token 全塞进一轮前向，在这次超长前向跑完之前，所有正在生成的 decode 请求都只能干等，用户端就会看到明显的卡顿。<strong>Chunked prefill</strong> 的思路很直接：把长 prompt 切成若干小块，分几轮消化，让已有请求能在块与块之间插空往前推一步。切块不会改变数学结果——每一段依然沿用全局位置编号，比如前 512 个 token 算完后，下一块从位置 512 接着算，注意力层照常读取前面写进 KV cache 的历史，再对当前块内部做因果掩码。</p>
+<p>这里本质上是在 <strong>prefill 效率</strong>和 <strong>decode 平滑度</strong>之间做权衡。chunk 切得太碎，每轮固定的调度开销、kernel 启动耗时加上过小的矩阵形状，会把 GPU 算力浪费掉，prefill 吞吐掉得厉害；chunk 拉得太长，长 prompt 的首字算得更快了，正在跑的 decode 请求却会被这一轮拉出很长的 ITL 尖峰。所以预算并没有放之四海而皆准的默认值，实际调优时直接在目标硬件和真实长度分布上扫一轮预算，找到「矩阵已经基本打满算力、ITL 还没撞上延迟红线」的拐点就行。</p>
+<p>放到真实引擎里，vLLM V1 的三个核心参数经常被混用：<code>max_num_batched_tokens</code> 管的是<strong>单轮的 token 预算 \(B\)</strong>，<code>max_num_seqs</code> 管<strong>同时活跃的请求条数</strong>，<code>max_model_len</code> 才管<strong>单条请求的上下文总长上限</strong>。把长 prompt 切成多轮后，它的位置编号和总上下文长度一点没变，所以 <code>max_num_batched_tokens</code> 完全可以远小于 <code>max_model_len</code>；反过来，遇到超长输入报错时，要核对的是「输入 token 数 + 预留输出长度」有没有超过 <code>max_model_len</code>。</p>
 <h2 id="admission">计算位置够用，缓存也要有地方写</h2>
-<p>一轮开始前，每条入选请求都要为新增 K/V 获得容量。设页大小为 \(b\)，请求已有 \(s_r\) 个位置，本轮追加 \(n_r\) 个，需要新增的页数为</p>
+<p>光有计算名额还不够——每条入选请求还得在显存里拿到存放新 KV 的物理页。设每页能存 \(b\) 个 token，请求 \(r\) 当前已有 \(s_r\) 个 token，本轮打算再追加 \(n_r\) 个，那它需要新申请的页数就是</p>
 $$\Delta p_r=\left\lceil\frac{s_r+n_r}{b}\right\rceil-\left\lceil\frac{s_r}{b}\right\rceil.$$
-<p>假设每页 16 token，四条请求当前长度都为 16，下一轮各推进一个 token，就需要同时取得 4 页。若空闲池只有 3 页，调度器必须缩小本轮集合或回收其他状态。已有长度为 15 的请求则可以写入自己的最后一个空槽。这个差异解释了为什么同样的 batch size 会突然触发抢占。</p>
-<p>执行流程可以明确为四步：先计算候选集合和所需页数，再一次性预留资源；前向成功后提交长度与采样结果；请求完成、取消或超时后统一归还页面。预留失败时保持请求的原状态，避免某些请求已经加长、另一些还停在上一轮。</p>
+<p>这个向上取整的台阶，解释了线上一个很常见、乍看反直觉的现象：<strong>batch size 明明一点没变，服务却突然触发了抢占</strong>。举个例子，设页大小 \(b=16\)。如果四条活跃请求当前长度都是 15，下一轮各追加 1 个 token，刚好填满各自现有页的最后一个空槽，需要的新页数为 0，风平浪静；可到了再下一轮，四条请求长度全变成了 16，同时跨过页边界，一下子就需要 4 个新页。要是此时空闲页池只剩 3 页，调度器只能把其中一条踢出本轮，甚至抢占回收它的缓存。</p>
+<p>所以工程上必须把一轮的执行做成类似事务的四步：先算出本轮候选名单和总需求页数 \(\sum \Delta p_r\)，再<strong>一次性预留</strong>全部物理页；等前向真正跑完，再提交新的序列长度与采样结果；请求正常结束、被客户端取消或超时后，走同一入口归还物理页。只要预留环节凑不齐页数，整轮直接回退调整候选集合，绝不让部分请求已经写了新缓存、另一部分还卡在上一轮的半截状态出现。</p>
 <h2 id="engineering">怎样定位真实服务中的长尾</h2>
-<p><strong>首 token 很慢，已有请求却输出平稳。</strong>这常发生在 decode 优先而新请求积压时。先看等待队列长度、最老请求等待时间和 prefill 每轮实际获得的预算，再为 prefill 设定服务额度或等待时间上限。公平性目标可以用等待年龄表示，让持续到来的短 decode 工作无法无限推迟同一条长 prompt。</p>
-<p><strong>吞吐增大后出现周期性延迟尖峰。</strong>将尖峰与 KV 利用率、抢占次数和重算 token 数对齐。抢占释放显存，却会让被恢复的请求再次执行一部分 prefill。若反复到达容量边界，应降低活动序列数或增长承诺，检查页大小与长度分布，并把恢复计算计入实际服务成本。</p>
-<p><strong>一次请求结束后显存占用持续升高。</strong>沿正常结束、EOS、客户端取消、超时、异常五条路径检查同一释放入口，记录请求持有的物理页与引用计数。固定小负载反复运行，结束后空闲页数应返回基线。共享 prefix 块可以继续驻留，但活动引用数应正确减少。</p>
-<p>线上调度还会与 CPU 提交和异步执行重叠。排查时给每轮分配单调递增的 ID，把“计划的请求”“实际执行的输入”“提交的输出”分别记录。这样可以定位批次重排、取消与结果回传之间的竞态，而不必从最终生成文本猜测是哪一轮出错。</p>
-<p>容量实验最好使用开放到达过程：按固定时间戳向服务提交请求，使某轮变慢时，后面的请求仍然按计划到达。这样队列会显式积累，能够看清系统何时接近饱和。固定并发的闭环测试会在响应变慢时自动降低新请求到达速率，适合测执行效率，却可能掩盖等待时间的增长。两类实验分别记录到达率、完成率与队列长度，才能将调度收益解释到服务层。</p>
+<p>把调度原理搬到线上，长尾延迟往往不是算子本身慢，而是队列、显存边界和异步状态机打架的结果。排查时可以顺着几种典型症状往下挖：</p>
+<p><strong>首字很慢，已有请求却吐字平稳。</strong>十有八九是 decode 优先策略把新请求饿死了。先对照看三条指标：等待队列长度、队头请求的等待时长，以及每轮真正分给 prefill 的 token 数。确认是 prefill 抢不到名额后，要么给 prefill 设一个保底配额，要么按等待时间做老化提权（aging），别让源源不断的 decode 把新来的长 prompt 无限往后推。</p>
+<p><strong>吞吐拉高后出现周期性延迟尖峰。</strong>把尖峰时间戳和 KV 利用率、抢占次数、重算 token 数叠在一张图上对齐，通常一眼就能抓到凶手。抢占虽然立刻腾出了显存，代价却是被踢出去的请求恢复时得重新跑一遍 prefill（或者承受换出/换回拷贝），白白吃掉好几轮预算。如果系统反复撞上容量红线，硬靠抢占扛着只会越跑越慢，更稳妥的做法是收紧准入——压低最大活跃序列数、给在跑请求的后续增长留出余量。</p>
+<p><strong>请求跑完后显存还在缓慢爬升。</strong>多半是某条异常退出路径漏了归还物理页。把正常结束、EOS、客户端主动取消、超时、运行异常五条路径收拢到同一个释放入口，并在日志里跟踪每条请求持有的物理页和引用计数。最省事的回归测试是用固定小流量反复跑几轮，结束后空闲页数必须严格回到基线；如果开了 prefix caching，共享块可以继续驻留，但它们的活跃引用计数必须降下来。</p>
+<p>另外，生产引擎为了隐藏调度开销，通常会把 CPU 组批和 GPU 异步执行重叠起来。真遇到批次乱序、请求刚取消结果又回传这类竞态 bug，靠最终生成出来的文本根本猜不出哪一步串台了——给每一轮打上单调递增的 iteration ID，把「调度器计划跑的名单」「实际送进 GPU 的输入」「最终提交的输出」分开落盘，很快就能把问题锁到具体某一轮。</p>
+<p>最后说一个压测时常踩的坑：测调度器的容量边界，应该用<strong>开放到达（open-loop）</strong>测试，也就是按预定时间戳持续发请求，服务器一轮跑慢了，后面的请求照样按点进来，队列会老老实实堆高，系统在哪一档到达率下开始饱和一目了然。常见的固定并发闭环压测（跑完一条再发一条）适合测单点执行效率，但服务器一变慢、发压端也跟着减速，排队延迟不知不觉就被藏起来了。</p>
 <h2 id="exercises">练习：核对时间与容量</h2>
-<div class="engine-exercise"><h3>1. 首 token 到底在什么时候产生？</h3><p>按上面的 4-token 预算，写出 A、B、C 的全部输出时刻，并计算 B 和 C 的 TTFT。</p><details><summary>参考解答</summary><p>A 为 [8, 13, 16.5] ms，B 为 [8, 13] ms，C 为 [16.5, 19.5] ms。B 的 TTFT 是 8−2=6 ms；C 是 16.5−6=10.5 ms。最后一段 prefill 完成时已经得到第一个输出分布。</p></details></div>
-<div class="engine-exercise"><h3>2. 预算有空位，为什么仍要少选一条请求？</h3><p>页大小 8，三条请求长度分别为 7、8、16，每条都要追加 1 个 token。空闲池只有 1 页。求总需求，并给出一个可执行集合。</p><details><summary>参考解答</summary><p>新增页数分别为 0、1、1，共需 2 页。可以选择长度 7 和 8 的两条请求；也可以选择长度 7 和 16 的两条。剩下一条在后续轮次获得页面后继续。调度选择还要考虑等待年龄和服务目标。</p></details></div>
-<div class="engine-exercise"><h3>3. 增大 chunk 会怎样改变等待？</h3><p>已有 8 条 decode 请求，一个 chunk 含 64 个 prefill token；按 \(T=2+0.5P+D\) ms 估计轮时。若 chunk 改为 16，轮时下降多少？处理全部 64 个 prompt token 时固定成本增加多少？</p><details><summary>参考解答</summary><p>单轮从 42 ms 降到 18 ms，下降 24 ms。64 个 prefill token 分成 4 轮，固定成本由 2 ms 变为 8 ms，增加 6 ms；期间 decode 也能推进更多轮。完整负载下还应把其输入和输出数一起统计。</p></details></div>
+<div class="engine-exercise"><h3>1. 首 token 到底在什么时候产生？</h3><p>沿用前面的 4-token 预算算例，写出 A、B、C 的全部输出时刻，并算出 B 和 C 的 TTFT。</p><details><summary>参考解答</summary><p>A 为 [8, 13, 16.5] ms，B 为 [8, 13] ms，C 为 [16.5, 19.5] ms。B 的 TTFT 是 \(8 - 2 = 6\) ms，C 是 \(16.5 - 6 = 10.5\) ms——因为最后一段 prefill 跑完就能直接采样出首 token，不需要再多等一轮 decode。</p></details></div>
+<div class="engine-exercise"><h3>2. 预算有空位，为什么仍要少选一条请求？</h3><p>页大小为 8，三条请求当前长度分别是 7、8、16，本轮各追加 1 个 token，但空闲池只剩 1 页。算一下总页数需求，再给出一个能直接执行的组合。</p><details><summary>参考解答</summary><p>三条请求的新增页数分别是 0、1、1，合计需要 2 页，超过了空闲池的 1 页。因此本轮最多放行两条：选长度 7 和 8，或者选长度 7 和 16，都刚好只用掉 1 页；剩下一条等后面腾出空闲页再继续推进。</p></details></div>
+<div class="engine-exercise"><h3>3. 调整 chunk 大小会怎样改变等待？</h3><p>场上已有 8 条 decode 请求，当前 chunk 含 64 个 prefill token，按 \(T = 2 + 0.5P + D\) ms 估算每轮耗时。如果把 chunk 缩小到 16，单轮耗时下降多少？把这 64 个 prompt token 全部跑完时，固定开销多花了多少？</p><details><summary>参考解答</summary><p>单轮耗时从 \(2 + 0.5\times64 + 8 = 42\) ms 降到 \(2 + 0.5\times16 + 8 = 18\) ms，少了 24 ms。代价是 64 个 prefill token 拆成了 4 轮，固定开销从 2 ms 涨到 8 ms（多花 6 ms）；换来的好处是，在这段 prefill 期间，8 条 decode 请求能连续推进 4 步，不用干等 42 ms 才吐一个字。</p></details></div>
 <h2 id="lab">运行确定性的调度实验</h2>
 <p><a href="/posts/continuous-batching/lab.py" download>下载 lab.py</a>，使用 Python 3 运行：</p><pre><code>python3 lab.py --budget 4
 python3 lab.py --budget 2</code></pre>
-<p>默认输出应包含 A=[8,13,16.5]、B=[8,13]、C=[16.5,19.5]，以及 <code>output_throughput=358.97 token/s</code>。脚本用独立手算的时间轴校验预算、token 总数和完成状态，时间来自上述成本公式。</p>
-<p>先修改 C 的到达时间，预测它会在哪个轮次加入；再把 decode 优先改为 prefill 优先，比较三条请求的输出间隔。下一步可以加入固定大小的页池，让每轮同时满足计算预算和缓存准入，接到<a href="/posts/mini-inference-engine/">最小推理引擎</a>中的真实前向。</p>
+<p>默认参数跑完后，输出里可以看到 A=[8,13,16.5]、B=[8,13]、C=[16.5,19.5]，以及 <code>output_throughput=358.97 token/s</code>；脚本内置了手算时间轴的断言，用来核对每轮预算、token 守恒和完成状态。</p>
+<p>动手改两处就能摸清调度器的脾气：先改改 C 的到达时间，提前猜一下它会在哪一轮插进来；再把脚本里的 decode 优先改成 prefill 优先，看看三条请求的 TTFT 和 ITL 怎么此消彼长。如果想再往前走一步，可以给它加上一个固定大小的页池，让每轮同时过「token 预算」和「缓存准入」两道关，然后直接接到<a href="/posts/mini-inference-engine/">最小推理引擎</a>的真实前向里跑起来。</p>
 <h2 id="references">参考与延伸阅读</h2><ul>
 <li><a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca</a>：iteration-level scheduling。</li>
 <li><a href="https://docs.vllm.ai/en/latest/configuration/optimization/">vLLM Optimization and Tuning</a>：V1 chunked prefill、预算与抢占指标。</li>
 <li><a href="https://github.com/vllm-project/vllm/issues/22531">vLLM #22531</a>：区分迭代预算、单请求长度和 chunk 大小的实践问题。</li>
-<li><a href="/posts/inference-benchmarking/">推理压测与 SLO</a>：将调度选择放到相同到达负载下比较。</li></ul>
+<li><a href="/posts/inference-benchmarking/">推理压测与 SLO</a>：在相同的开放到达负载下对比不同调度策略。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main><footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"p": {"label": "P · Prefill 位置数", "description": "本轮处理的 prompt token 总数。", "unit": "token/轮"}, "d": {"label": "D · Decode 请求数", "description": "本轮各处理一个新输入的 decode 请求数量。", "unit": "请求/轮"}, "b": {"label": "B · 迭代 token 预算", "description": "本轮 prefill 与 decode 输入位置数之和的上限。", "unit": "token/轮"}}}</script><script src="/assets/article-steps.js?v=1c7283b439be"></script><script>(()=>{const $=id=>document.getElementById(id);const fmt=(v,n=2)=>Number(v).toFixed(n);const bars=(rows,max=1)=>rows.map(r=>`<div class="engine-bar"><span>${r[0]}</span><div class="engine-track"><div class="engine-fill ${r[2]||''}" style="width:${Math.max(0,Math.min(100,100*r[1]/max))}%"></div></div><span>${fmt(r[1],3)}</span></div>`).join('');
 const schedule=[
@@ -78,4 +90,4 @@ ArticleSteps.mount('#schedule-demo',{steps:schedule,render(s){$('schedule-rows')
 function simulate(budget){let rs=[{id:'A',arrival:0,p:6,o:3,e:[]},{id:'B',arrival:2,p:2,o:2,e:[]},{id:'C',arrival:6,p:3,o:2,e:[]}],now=0,rounds=0;while(rs.some(r=>r.e.length<r.o)){let ready=rs.filter(r=>r.arrival<=now&&r.e.length<r.o);if(!ready.length){now=Math.min(...rs.filter(r=>r.arrival>now).map(r=>r.arrival));continue;}let decode=ready.filter(r=>r.p===0).sort((a,b)=>a.e.at(-1)-b.e.at(-1)||a.arrival-b.arrival).slice(0,budget),left=budget-decode.length,prefill=[];for(const r of ready){if(r.p&&left){let n=Math.min(r.p,left);prefill.push([r,n]);left-=n;}}let P=prefill.reduce((a,x)=>a+x[1],0),finish=now+2+.5*P+decode.length;decode.forEach(r=>r.e.push(finish));for(const [r,n] of prefill){r.p-=n;if(!r.p)r.e.push(finish);}now=finish;rounds++;}return{rs,now,rounds};}
 function update(){let B=+$('budget-input').value,run=simulate(B);$('budget-value').value=B;$('budget-result').textContent=`${run.rounds} 轮 · 总时长 ${fmt(run.now,1)} ms · 输出吞吐 ${fmt(7000/run.now)} token/s`;$('budget-rows').innerHTML=run.rs.map(r=>`<tr><td>${r.id}</td><td>${r.e.join('，')}</td><td>${fmt(r.e[0]-r.arrival,1)}</td></tr>`).join('');}$('budget-input').addEventListener('input',update);update();
 })();</script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

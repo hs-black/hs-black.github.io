@@ -52,53 +52,53 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>KV cache 压缩：把历史装得更小</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>一条长请求占用的显存，常常逐渐从模型权重转向 KV cache。32 层、8 个 KV 头、每头 128 维、BF16 的模型，每保存一个位置就增加 128 KiB；8192 个位置是一条请求 1 GiB，32 条这样的请求就是 32 GiB。</p>
-<p>缓存压缩可以从几个不同维度入手：让多个 query 共享 KV 头，把多头表示写入低维 latent，合并或淘汰位置，以及降低每个元素的存储位宽。先把这些维度写进同一份容量公式，再判断每种方法需要模型训练、缓存管理和 kernel 分别做哪些工作。</p>
-<nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#budget">一份历史的四个容量因素</a></li><li><a href="#architecture">GQA 与 MLA 怎样减少状态</a></li><li><a href="#quantization">把一组数映射到整数码</a></li><li><a href="#metadata">实际位宽还包括 scale 和残差区</a></li><li><a href="#axes">为什么 K 和 V 适合不同分组</a></li><li><a href="#positions">合并和淘汰位置需要未来查询的假设</a></li><li><a href="#engineering">容量收益怎样转成推理收益</a></li><li><a href="#exercises">预算与质量练习</a></li><li><a href="#lab">同时检查误差与字节</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
-<h2 id="budget">一份历史的四个容量因素</h2>
-<p>普通 GQA 的缓存容量为：</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>上下文一长，推理显存的大头很快就会从模型权重变成 KV cache。拿一个 32 层、8 个 KV 头、每头 128 维、BF16 精度的模型算账：每多存一个位置就是 128 KiB，8192 长度的单条请求要吃掉 1 GiB，并发 32 条就是 32 GiB。</p>
+<p>把 KV cache 压小，无非四条路：让多个 query 共享 KV 头、把多头压进低维潜向量、降低每个数的存储位宽，或者干脆合并、淘汰旧位置。下面先算清显存总账，再逐个拆解它们分别改的是模型架构、缓存布局还是计算 kernel，以及账面上的压缩率怎样才能真正换成推理加速。</p>
+<nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#budget">一份 KV cache 的显存总账</a></li><li><a href="#architecture">GQA 与 MLA 怎样减少状态</a></li><li><a href="#quantization">把一组数映射到整数码</a></li><li><a href="#metadata">实际位宽还包括 scale 和残差区</a></li><li><a href="#axes">为什么 K 和 V 适合不同分组</a></li><li><a href="#positions">合并和淘汰位置，绕不开未来查询的假设</a></li><li><a href="#engineering">容量收益怎样转成推理收益</a></li><li><a href="#exercises">预算与质量练习</a></li><li><a href="#lab">同时检查误差与字节</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
+<h2 id="budget">一份 KV cache 的显存总账</h2>
+<p>普通 GQA 单条请求的 KV cache 容量是五个量连乘，再乘一个 2：</p>
 $$M_{KV}=2\,L\,H_{kv}\,S\,\htmlData{symbol=head-dim}{d}\,\htmlData{symbol=bytes}{b_e}.$$
-<p>其中 \(L\) 是层数，\(H_{kv}\) 是每层 KV 头数，\(S\) 是已保存位置数，\(d\) 是每头维度，\(b_e\) 是每元素字节数。系数 2 对应 key 和 value 两份。同长度的 \(B\) 条请求再乘以 \(B\)；长度不同时，对各请求的 \(S\) 求和。</p>
-<p>GQA 减少 \(H_{kv}\)，位置淘汰减少 \(S\)，数值量化减少 \(b_e\)。MLA 则用另一种状态形状替代两份多头张量。模型架构决定可以采用哪些表示；缓存实现决定这些表示是否按紧凑布局实际保存。</p>
+<p>这里 \(L\) 是层数，\(H_{kv}\) 是每层 KV 头数，\(S\) 是已保存的位置数，\(d\) 是每头维度，\(b_e\) 是每个元素的字节数，最前面的系数 2 对应 key 和 value 各存一份。如果同时服务 \(B\) 条长度相同的请求，总显存就再乘以 \(B\)；长度不一时，把各条请求的 \(S\) 加起来即可。</p>
+<p>前面提到的四条压缩路线，正好打在这张账单的不同位置上：GQA 砍的是 \(H_{kv}\)，MLA 更彻底，直接用一条低维潜向量换掉了原本两份多头张量（改写了 \(2 H_{kv} d\) 这一整块）；而在推理侧，数值量化压的是 \(b_e\)，位置淘汰缩的是 \(S\)。前两条属于模型架构改动，必须在训练阶段就定型；后两条不用重训就能在推理框架里落地。但不管选哪条路，压缩后能不能真省下显存，还得看底层缓存有没有按紧凑布局实现。</p>
 <h2 id="architecture">GQA 与 MLA 怎样减少状态</h2>
-<p>GQA 让 \(H_q\) 个 query 头共享 \(H_{kv}\) 个 KV 头，每组大小 \(G=H_q/H_{kv}\)。例如 32 个 query 头共享 8 个 KV 头，KV 元素数降为 MHA 的 1/4。计算输出时，各 query 仍有自己的分数和加权和。Kernel 若在一组 query 之间复用同一份 K/V，还能把容量收益转成更少的读取。</p>
-<p>MLA 把每个位置的 K/V 内容共同压入 \(d_c\) 维 latent：\(c_j=W^{DKV}h_j\)，再由各头的矩阵恢复内容 key/value。内容点积可以调整结合顺序：</p>
+<p>GQA 的思路最直接：让 \(H_q\) 个 query 头分成小组，每组 \(G=H_q/H_{kv}\) 个 query 共享同一对 K/V 头。比如 32 个 query 头配 8 个 KV 头，KV 元素数立刻降为标准 MHA 的 \(1/4\)。算注意力时，同组里的每个 query 依然各自算自己的分数和加权和，所以表达能力损失有限；而只要 kernel 把同一份 K/V 读进片上缓存后喂给整组 query 复用，省下来的就不只是显存容量，连显存读取带宽也一起省了。</p>
+<p>MLA（Multi-head Latent Attention）走得更远。它不缓存展开后的多头 K 和 V，而是先把每个位置的隐藏状态 \(h_j\) 压成一个 \(d_c\) 维的潜向量 \(c_j=W^{DKV}h_j\)，需要时再用各头的上投影矩阵 \(W_i^{UK}, W_i^{UV}\) 还原出内容 key 和 value。但要是解码时真的先把 \(c_j\) 全展开再算注意力，省下的显存带宽又会被吃回去。关键技巧在于点积满足结合律，可以把上投影矩阵<strong>吸收</strong>到 query 这一侧：</p>
 $$q_i^\top W_i^{UK}c_j=\big((W_i^{UK})^\top q_i\big)^\top c_j.$$
-<p>先把 query 投影到 latent 空间，就能直接读取缓存里的 \(c_j\)。Value 的上投影也可与输出投影结合。带位置的部分单独保存为 \(d_R\) 维 key，因而每层每位置缓存元素数是 \(d_c+d_R\)。具体执行路径还要匹配 prefill、decode、分片和 kernel 的成本。</p>
-<p>以 \(d_c=512,d_R=64\) 为例，每位置每层保存 576 个元素。对照 8 个 KV 头、每头 128 维的 GQA，元素数是 \(2\times8\times128=2048\)，比例为 \(2048/576\approx3.56\)。若使用 BF16、32 层和 8192 个位置，GQA 是 1 GiB，latent 缓存为 288 MiB。</p>
+<p>换句话说，解码时只要把当前 query 先投影到 \(d_c\) 维潜空间，就能直接拿缓存里的 \(c_j\) 做内积，根本不用把历史 K 展开；同理，value 的上投影 \(W_i^{UV}\) 也能合并进输出投影矩阵里。（实际推理中，prefill 阶段算力更充裕，常直接展开走标准多头注意力；decode 阶段卡在显存带宽上，才走这套矩阵吸收路径。）唯一没法吸收的是 RoPE——旋转矩阵夹在 \(q\) 和 \(k\) 中间，挡住了矩阵结合——所以 MLA 另开一条所有头共享的 \(d_R\) 维位置 key 单独存下来。算下来，每层每个位置只需要存 \(d_c+d_R\) 个数。</p>
+<p>代一组常见数字感受一下：取 \(d_c=512, d_R=64\)，每层每个位置只存 576 个元素；对照前面 8 个 KV 头、每头 128 维的 GQA（每层每位置 \(2\times 8\times 128=2048\) 个元素），状态直接缩成了原来的 \(576/2048\)，压缩约 3.56 倍。同样是 BF16、32 层、8192 个位置，GQA 要占 1 GiB，MLA 的潜向量缓存只要 288 MiB。</p>
 <h2 id="quantization">把一组数映射到整数码</h2>
-<p>对称 INT4 量化的一种常见窄范围约定是使用整数码 −7 到 7。给一组实数选择 scale \(s=\max|x|/7\)，然后存储 \(q=\operatorname{clip}(\operatorname{round}(x/s),-7,7)\)，读取时重构 \(\hat x=sq\)。这里 round 取最近整数，恰好处在中点时取偶数。在没有裁剪的范围内，每个元素的舍入误差最多约为 \(s/2\)。</p>
-<figure class="article-figure" id="kv-quant-demo"><h3>四个缓存元素的量化与重构</h3><p>输入固定为 [−1,−0.2,0.3,1]。步长控制整数刻度；步长过小时，两端会被裁剪。</p><label>Scale s <input id="kv-scale" type="range" min="0.05" max="0.3" step="0.01" value="0.14"><output id="kv-scale-value"></output></label><table><thead><tr><th>输入</th><th>整数码</th><th>重构</th><th>误差</th></tr></thead><tbody id="kv-quant-rows"></tbody></table><div class="figure-metric" id="kv-quant-error"></div></figure>
-<p>取精确 scale \(1/7\)，整数码为 [−7,−1,2,7]，重构为 [−1,−1/7,2/7,1]，最大误差为 \(2/35\approx0.05714\)。K 和 V 的误差进入不同路径：K 误差先改变 logits，V 误差直接改变加权内容。</p>
-$$\Delta s_j=\frac{q^\top\Delta k_j}{\sqrt d},\qquad \Delta a\approx\big(\operatorname{diag}(a)-aa^\top\big)\Delta s,\qquad \Delta y_V=\sum_j a_j\Delta v_j.$$
-<p>这里 \(a\) 是原始 attention 权重，\(\Delta y_V\) 固定这些权重，仅观察 V 误差。对 K-only、V-only 和联合量化分别测试，能看清当前任务主要受哪条误差路径影响。</p>
+<p>如果不改模型结构，最直接的省显存手段就是压低每个元素的位宽 \(b_e\)。做对称 INT4 量化时，通常会舍掉 \(-8\)，只用对称的整数码 \([-7, 7]\)。给一组实数定出步长（scale）\(s=\max|x|/7\)，把每个数映射成整数 \(q=\operatorname{clip}(\operatorname{round}(x/s),-7,7)\) 存起来（恰好在半整数点时向偶数舍入），读取时再乘回步长得到重构值 \(\hat x=sq\)。只要数值落在 \([-7s, 7s]\) 内没有触发截断，每个元素的量化误差最多只有半个步长 \(s/2\)。</p>
+<figure class="article-figure" id="kv-quant-demo"><h3>四个缓存元素的量化与重构</h3><p>输入固定为 [−1, −0.2, 0.3, 1]。拖动步长可以看到一对直接的权衡：步长太大，中间数值的刻度变粗；步长太小，两端超过 ±7s 的元素会被截断。</p><label>Scale s <input id="kv-scale" type="range" min="0.05" max="0.3" step="0.01" value="0.14"><output id="kv-scale-value"></output></label><table><thead><tr><th>输入</th><th>整数码</th><th>重构</th><th>误差</th></tr></thead><tbody id="kv-quant-rows"></tbody></table><div class="figure-metric" id="kv-quant-error"></div></figure>
+<p>在上图里取刚好不截断的精确步长 \(s=1/7\)，四个数对应的整数码是 \([-7, -1, 2, 7]\)，还原回来是 \([-1, -1/7, 2/7, 1]\)，最大误差落在 \(-0.2\) 上，为 \(2/35\approx 0.05714\)（小于理论误差上界 \(s/2 = 1/14 \approx 0.0714\)）。</p>
+<p>不过，同样的量化误差落到 K 上和落到 V 上，破坏注意力输出的方式完全不同。固定原始注意力权重 \(a\) 时，V 的误差是线性的，只是按权重直接混进输出里；而 K 的误差会先扰动打分 logits，再穿过 softmax 的雅可比矩阵，把整条注意力分布挪偏：</p>
+$$\Delta s_j=\frac{q^\top\Delta k_j}{\sqrt d},\qquad \Delta a\approx\big(\operatorname{diag}(a)-aa^\top\big)\Delta s,$$
+$$\Delta y_V=\sum_j a_j\Delta v_j.$$
+<p>从式子就能看出两者的脾气不一样：如果某个位置的注意力本来非常尖锐，K 上一点偏差就可能让 softmax 把权重切到错误的 token 上；V 误差则只会让取出来的内容稍微发糊。所以调低位宽量化时，通常要把 K-only、V-only 和联合量化拆开测，才能定位当前任务到底卡在哪条误差路径上。</p>
 <h2 id="metadata">实际位宽还包括 scale 和残差区</h2>
-<p>若每 \(g\) 个元素共享一个 2 B scale 和一个 2 B zero-point，INT4 的平均存储为 \(0.5+4/g\) B/元素。\(g=64\) 时是 0.5625 B，较 BF16 的压缩倍数约为 3.56。最后一组不足 \(g\) 个元素时仍要保存一组元数据；底层布局还可能加入对齐填充。</p>
-<p>近期 token 常保留为高精度 residual 区，积累到合适粒度后再量化。设总长度 \(S\)，近期高精度长度 \(R\)，普通 GQA 维度仍为 \(L,H_{kv},d\)，预算可写为：</p>
+<p>从 BF16 降到 INT4，账面上像是 4 倍压缩，但实际永远拿不到 4 倍。首先，每组 \(g\) 个元素都得配一份量化元数据：按常见的仿射量化，每组存一个 2 B 的 scale 和一个 2 B 的 zero-point，平摊到每个元素上就是 \(0.5+4/g\) 字节。取 \(g=64\) 时，实际开销是 0.5625 B/元素，相对 BF16 的压缩率已经从 4 倍掉到 \(2/0.5625 \approx 3.56\) 倍；如果尾组凑不满 \(g\) 个元素，或者底层布局为了访存对齐加了 padding，实际还要再多占一点。</p>
+<p>另一块吃掉压缩率的是<strong>残差区（residual buffer）</strong>。推理时通常不会每出一个 token 就立刻量化，而是把最近的 \(R\) 个位置留在 BF16 高精度缓冲区里——既能保住模型对近期上下文的敏感度，也方便等攒满一整组再批量打包。把总长度 \(S\) 拆成已量化的 \(S-R\) 和高精度保留的 \(R\)，普通 GQA 的真实显存账就变成：</p>
 $$M=2LH_{kv}d\left[(S-R)\left(0.5+\frac4g\right)+2R\right].$$
 <figure class="article-figure" id="kv-budget-demo"><h3>分组元数据与近期缓存怎样分摊显存</h3><p>固定 32 层、8 个 KV 头、每头 128 维、8192 个位置；近期使用 BF16，较早位置使用带 scale/zero 的 INT4。</p><label>分组大小 g <select id="kv-group"><option>32</option><option selected>64</option><option>128</option></select></label><label>近期位置 R <input id="kv-residual" type="range" min="0" max="1024" step="128" value="128"><output id="kv-residual-value"></output></label><div class="figure-bars" id="kv-budget-bars"></div><div class="figure-metric" id="kv-budget-result"></div></figure>
-<p>上图默认 \(g=64,R=128\)，旧缓存约 283.5 MiB，近期缓存 16 MiB，总计 299.5 MiB，较原来的 1024 MiB 压缩约 3.42 倍。减小分组能更细地适应局部数值范围，但元数据和反量化工作会随之增加。</p>
+<p>按上图的默认配置（\(g=64, R=128\)），旧缓存占 283.5 MiB，近期残差区占 16 MiB，合计 299.5 MiB——相比原本的 1024 MiB，实际压缩率是 3.42 倍。把 \(g\) 调小能让每组贴合更局部的数值范围、压低量化误差，代价是元数据成倍膨胀，解码时要多读、多算更多 scale。</p>
 <h2 id="axes">为什么 K 和 V 适合不同分组</h2>
-<p>若某个 K 通道持续出现大值，把同一 token 的全部通道放进一组，会让这个大通道拉大整个组的 scale，小通道只能使用很粗的刻度。按通道沿历史位置分组，可以把不同通道的范围分开。V 的分布与使用方式不同，按 token 分组往往更方便保留当前位置的内容结构；最终选择应结合模型的离群分布和 kernel 布局。</p>
-<p>可以构造一个具有固定离群通道的 K 张量，分别进行按 token 与按通道分组。先比较 K 重构误差，再用相同 query 检查 logits 和最终输出。误差较小的存储布局还需要匹配批量读取、scale 寻址和解码路径，才能同时得到数值与性能收益。</p>
-<p>量化组的轴还决定增量写入方式。按时间轴组成一个 K 组时，新 token 到来可能让最后一个组继续增长；组的最大值变化后，scale 和已有整数码需要一起更新。近期高精度区域可以把这类频繁重写推迟到组满时完成。按 token 的 V 组通常在写入时就拥有该位置的全部通道，比较容易一次确定 scale。</p>
-<p>对分页缓存，量化组、物理页和 kernel tile 是三个粒度。若组跨越物理页，scale 的归属和尾部回收会更复杂；若每页独立量化，最后一组可能有填充。选择粒度时可以先列出一页的整数码字节、scale 数量、尾组元素数，再检查一次 attention tile 会读取多少页和多少份元数据。这样的布局预算能把“数学压缩率”接到真实显存访问上。</p>
-<h2 id="positions">合并和淘汰位置需要未来查询的假设</h2>
-<p>窗口模型可以在规定的可见范围之外释放 K/V。内容选择模型则需要评估未来 query 是否仍会需要那些位置。一次查询读取得少，说明的是这次读取集合；决定永久删除时，需要额外的保留或恢复策略。</p>
-<p>位置合并还会改变 attention 的位置语义。两个 key 分别经过不同 RoPE 角度旋转，合并后的向量对应怎样的逻辑位置、代表怎样的概率质量，都需要在算法中定义。评估时可以先做远距离数字检索、多轮指代和顺序任务，再看整体语言指标。这样能区分量化造成的小数值偏差与历史信息真正丢失的影响。</p>
+<p>分组量化最怕“一颗老鼠屎坏了一锅粥”：只要组里混进一个极大值，整组的 scale 就会被撑大，其他正常数值只能挤在寥寥几个整数档位里。大模型的 K 和 V 恰恰把离群值长在了不同方向上——K 常常在<strong>固定几个通道</strong>上持续出现大值，如果按 token 把所有通道捆成一组，那几个离群通道就会拖垮同 token 里其余所有通道的精度；反过来，如果<strong>按通道沿时间轴</strong>分组，离群通道自己用大 scale，正常通道各自保留细刻度，重构误差能掉一大截（后面的 <code>lab.py</code> 里有对照实验）。V 没有这么强的固定通道离群特征，而且注意力输出本来就是按 token 对 V 做加权求和，<strong>按 token</strong>（跨通道）分组既能保住单个位置的内容结构，实现起来也利索得多。</p>
+<p>分组方向不只是精度问题，还直接决定了 decode 时新 token 怎么增量写入。按 token 分组的 V 很好办：新 token 一算出来，它的全部通道就齐了，当场算一次 scale 量化入库，之后再也不用动。但按通道沿时间轴分组的 K 就麻烦了：每生成一个新 token，最后一个时间组都在变长；只要新来的值刷新了组内最大绝对值，scale 就得重算，前面已经写好的整数码也得跟着重写。这正是上一节的 <strong>BF16 残差区</strong>在工程上不可或缺的原因——新 token 的 K 先堆在高精度缓冲区里，等攒满 \(g\) 个位置，再沿时间轴一次性打包量化，彻底免掉反复重写。</p>
+<p>放到分页缓存（如 PagedAttention）里，还得把三个粒度对齐：<strong>量化组大小 \(g\)</strong>、<strong>物理页大小</strong>和 <strong>kernel 读取的 tile 大小</strong>。如果一个按时间轴分的 K 组跨过了两个物理页，不仅 scale 不好归属，回收页面或做前缀共享时也会多出一堆边界特判；反过来，如果硬性按页独立量化，每页凑不满一组又会产生填充浪费。最省心的布局是让物理页大小正好等于 \(g\) 的整数倍，使每个页自包含完整的整数码和对应的 scale，这样算一个 attention tile 时，数据读取和元数据寻址就能严格对齐在整页边界上。</p>
+<h2 id="positions">合并和淘汰位置，绕不开未来查询的假设</h2>
+<p>比量化更激进的做法是直接缩小总长度 \(S\)——扔掉或者合并历史 token。这里必须分清两件事：<strong>这一步没读</strong>，不等于<strong>以后永远不读</strong>。固定滑动窗口之所以能直接释放窗口外的 K/V，是因为规则写死了未来任何 query 都不会再看那些位置；但如果是按内容动态挑 token 的稀疏注意力，当前注意力权重极低只能说明“这一步的 query 用不上它”，完全不保证 500 个 token 之后的 query 不会回头翻账。所以只要不是硬性滑动窗口，永久删除历史就必须承担遗忘风险，否则得配套卸载恢复、重算或压缩摘要这类保底机制。</p>
+<p>把多个相邻位置合并成一个槽位看起来比直接扔掉温和，但会碰上一个绕不开的数学细节：<strong>RoPE 位置语义</strong>。不同位置的 key 已经各自转过了不同的旋转角度，把两个转过不同角度的向量加权平均，合并出来的向量既不对应原来的任何一个逻辑位置，模长也会缩水，它在 softmax 里该算一份权重还是多份权重（概率质量要不要带权重修正），都需要算法显式定义。这也是为什么测淘汰或合并方案不能只看困惑度（PPL）——PPL 很容易被局部流畅度掩盖，必须拿远距离精确检索、多轮指代和顺序追踪去验，才能把“数值发糊”（量化误差）和“历史彻底丢了”（淘汰失误）区分开。</p>
 <h2 id="engineering">容量收益怎样转成推理收益</h2>
-<p>长上下文 decode 常受 KV 读取带宽限制，压缩后少搬的数据可能覆盖解码成本。短上下文时，量化、元数据寻址和反量化的固定开销占比更高。沿上下文长度和 batch 大小扫描，在相同权重、请求集合与输出长度下比较峰值显存、step 时间和输出误差，能找到压缩开始划算的区间。</p>
-<p>高效路径在消费每个 tile 时读取整数码与 scale，反量化后直接参与 attention。若先把全部历史展开成完整 BF16 临时张量，峰值内存和额外带宽会吞掉部分收益。Profiler 中要观察反量化输出的生命周期，以及量化后的缓存是否仍被另一份高精度副本长期持有。</p>
-<p>Residual 管理也需要按实际新增长度做预算。单 token decode 每次增加 1，chunked prefill 一次可能增加几百个位置；量化触发条件应计算“原 residual 长度 + 本次输入长度”。构造跨阈值的 chunk，逐次记录量化区与高精度区的长度及峰值内存，可以验证 flush 粒度和显存上界。</p>
-<p>还可以估算压缩的带宽回本点。设原始 KV 读取量为 1 GiB，压缩后为 0.3 GiB，有效带宽为 1 TB/s，理想节省约 0.75 ms。若新增解码与管理开销为 0.2 ms，这部分 attention 有机会净省约 0.55 ms；同样开销放到仅 64 MiB 的短历史上，节省量可能不足以抵偿。把同一路径实测的有效带宽和新增耗时代入，就能得到对应负载下的回本判断。</p>
-<p>质量实验也应覆盖缓存的生命周期。先量化一个固定前缀，然后让后续 query 逐步变化，观察早期 key 的小误差会不会在新的查询方向上被放大。多轮聊天、长文引用和精确数字提取适合暴露这种差异。再固定请求与随机种子，逐项比较 K-only、V-only、组大小和 residual 长度，让一次变化对应一个可解释的原因。</p>
+<p>省下显存不等于推理自动变快，压缩能不能回本，取决于<strong>少搬的数据量</strong>能不能盖过<strong>新增的反量化与管理开销</strong>。长上下文 decode 往往卡在 HBM 读取 KV 的带宽上，算一笔账就很清楚：假设原始 KV 每次 decode 要读 1 GiB，压缩后降到 0.3 GiB，在 1 TB/s 有效带宽下理想能省约 0.75 ms；如果反量化和元数据寻址多花 0.2 ms，注意力阶段还能净赚约 0.55 ms。但把同样的 0.2 ms 固定开销放到只有 64 MiB 的短上下文上，省下来的搬运时间还不到 0.05 ms，压缩反而拖慢了延迟。真正上线前，需要沿上下文长度和 batch 大小扫一遍实测的延迟与峰值显存，找到压缩开始划算的拐点。</p>
+<p>就算落在带宽受限的长上下文区间，kernel 写得不对一样会把收益吐回去。高效路径必须把反量化<strong>融合进 attention 计算</strong>里：按 tile 把整数码和 scale 读进片上缓存，当场反量化并完成点积，绝不把解压结果写回 HBM。要是偷懒先把整段历史展开成一张完整的 BF16 临时张量再调标准 attention，峰值显存和多出来的读写带宽立刻就能抵消压缩的好处。抓 profiler 时盯紧两件事：有没有这种整张展开出来的短命大张量，以及框架里是不是还挂着一份没释放的高精度缓存副本。</p>
+<p>另一个容易踩的坑藏在残差区的触发条件里。单 token decode 每次长度只加 1，很容易顺手写成“等于阈值就量化”；但一碰上 chunked prefill 或投机解码，一次可能进来几百个 token，直接越过阈值。触发判断必须按<strong>原残差长度 + 本次新增长度</strong>来算，超限就按整组批量 flush，只把凑不满一组的尾巴留在残差区里，否则残差区会悄悄膨胀，把显存预算顶爆。</p>
+<p>最后，精度验证别只盯着单步前向的重构误差。KV cache 是跨步复用的：早期被量化好的 prefix key，后面会反复面对方向完全不同的新 query，某个在写入当步微不足道的误差，可能在多轮对话或长文回查时被新的查询方向放大。拿多轮聊天、长文引用和精确数字提取跑完整生命周期测试，才能在上线前暴露这类退化。</p>
 <h2 id="exercises">预算与质量练习</h2>
-<div class="article-exercise"><h3>1. 4 bit 实际压缩多少</h3><p>1,048,576 个元素，BF16；INT4 每 64 个元素存 4 B 元数据。量化后多少 KiB，压缩几倍？</p><details><summary>展开解答</summary><p>整数码占 512 KiB，元数据占 64 KiB，总计 576 KiB。原来是 2048 KiB，比例为 2048/576≈3.56。</p></details></div>
-<div class="article-exercise"><h3>2. Latent 状态容量</h3><p>32 层、8192 个位置、BF16，latent 512 维加位置 key 64 维。缓存多少 MiB？</p><details><summary>展开解答</summary><p>每层每位置保存 512+64=576 个 BF16 元素，占 1152 B。32 层、8192 个位置共有 262,144 份状态，乘以每份的字节数，合计 301,989,888 B，即 288 MiB。</p></details></div>
-<div class="article-exercise"><h3>3. 当前读取与长期保存</h3><p>一个动态选择器每步只读取 10% 的历史。需要什么额外条件，才可以释放另外 90% 的缓存？</p><details><summary>展开解答</summary><p>需要证明未来查询的可见性规则会永久排除这些位置，或提供恢复、重算、压缩替代等机制。固定滑动窗口有明确的淘汰边界；内容相关选择需要进一步的保留策略与质量评估。</p></details></div>
+<div class="article-exercise"><h3>1. 4 bit 实际压缩多少</h3><p>有 1,048,576 个 BF16 元素，改用 INT4 量化，每 64 个元素存 4 B 元数据。量化后总共占多少 KiB，实际压缩了几倍？</p><details><summary>展开解答</summary><p>整数码占 512 KiB，元数据占 64 KiB，总计 576 KiB。原来的 BF16 是 2048 KiB，压缩比为 2048/576 ≈ 3.56 倍。</p></details></div>
+<div class="article-exercise"><h3>2. Latent 状态容量</h3><p>32 层模型、8192 个位置、BF16 精度，每层每位置存 512 维潜向量加 64 维位置 key。整条请求的缓存占多少 MiB？</p><details><summary>展开解答</summary><p>每层每位置保存 512+64 = 576 个 BF16 元素，即 1152 B。32 层 × 8192 个位置共有 262,144 份状态，合计 301,989,888 B，正好是 288 MiB。</p></details></div>
+<div class="article-exercise"><h3>3. 当前读取与长期保存</h3><p>一个动态稀疏选择器每步只读取 10% 的历史。需要满足什么额外条件，才能把另外 90% 的缓存直接释放掉？</p><details><summary>展开解答</summary><p>必须能保证那 90% 的位置在后续所有步骤里都<strong>永远不再会被访问</strong>（比如固定滑动窗口那样有硬性可见边界），否则直接释放就是永久丢信息。对内容相关的动态选择，要么配卸载恢复、重算或压缩摘要机制，要么明确接受一定程度的信息损失并用长距离检索等任务控制质量下限。</p></details></div>
 <h2 id="lab">同时检查误差与字节</h2>
-<p><a href="/posts/kv-cache-compression/lab.py" download>下载 NumPy 实验</a>并运行 <code>python3 lab.py --seed 7 --group 32</code>。它检查 INT4 舍入界，分别测量 K-only、V-only 输出误差，并核对 576 KiB 元数据算例与 299.5 MiB residual 算例。将 group 改为 16、64，比较误差；实验中的整数码使用 int8 保存以便观察，容量计算按两个 INT4 打包进一个字节的布局进行。</p>
-<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2305.13245">GQA</a>；<a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2</a>：共享头与 latent 缓存。</li><li><a href="https://arxiv.org/abs/2402.02750">KIVI</a>：K/V 的分组轴与低位缓存。</li><li><a href="https://huggingface.co/docs/transformers/kv_cache">Transformers cache strategies</a>：量化后端、residual 与长度权衡。</li><li><a href="https://github.com/huggingface/transformers/issues/49393">Transformers #49393</a>：多 token 更新跨越 residual 阈值的复现。</li></ul>
+<p><a href="/posts/kv-cache-compression/lab.py" download>下载 NumPy 实验</a>并运行 <code>python3 lab.py --seed 7 --group 32</code>。脚本会核验 INT4 舍入误差上界，分别测 K-only 和 V-only 对注意力输出的影响，核对前文的 576 KiB 元数据算例与 299.5 MiB 残差区算例，并构造带离群通道的 K 张量，直接对比按 token 分组和按通道分组的 MSE。可以把 <code>--group</code> 换成 16 或 64 跑一遍，看分组粒度怎么影响误差（脚本里为了方便打印，整数码用 <code>int8</code> 存，但字节数按两个 INT4 打包进 1 字节的真实布局计算）。</p>
+<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2305.13245">GQA</a>；<a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2</a>：共享 KV 头与潜向量缓存。</li><li><a href="https://arxiv.org/abs/2402.02750">KIVI</a>：K/V 的不同分组轴与低位缓存。</li><li><a href="https://huggingface.co/docs/transformers/kv_cache">Transformers cache strategies</a>：量化后端、残差区与长度权衡。</li><li><a href="https://github.com/huggingface/transformers/issues/49393">Transformers #49393</a>：多 token 更新跳过残差区阈值的复现。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"head-dim": {"label": "d · 每头维度", "description": "普通 GQA 容量算例中，每个 key/value 头的分量数。", "unit": "元素/头"}, "bytes": {"label": "bₑ · 元素字节数", "description": "一个缓存元素的存储字节数；BF16 为 2 B。", "unit": "B/元素"}}}</script>
@@ -112,5 +112,5 @@ $$M=2LH_{kv}d\left[(S-R)\left(0.5+\frac4g\right)+2R\right].$$
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

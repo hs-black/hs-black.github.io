@@ -52,58 +52,59 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>RoPE 与长上下文扩展</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>同一组词换一个顺序，意思就可能改变。Attention 的点积先比较 query 和 key 的内容，模型还需要把位置关系放进比较过程。RoPE（rotary position embedding）在每个头内旋转 Q、K 的二维通道对，让点积随两个位置的距离变化。</p>
-<p>这个旋转会贯穿推理引擎：输入如何填充、缓存追加到哪里、长上下文采用哪组频率，都决定同一对 token 是否得到一致的相位。把旋转公式和缓存生命周期一起检查，才能解释“短输入正常，长输入或分块输入开始出错”的现象。</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>同样几个词，换个顺序意思就可能完全不同。可标准 attention 做点积时只比较 query 和 key 的内容，本身对顺序一无所知。RoPE（Rotary Position Embedding）的做法很直接：在每个注意力头里，把 Q 和 K 的通道两两配对，按 token 所在的位置做二维旋转，让点积自然带上两个位置之间的距离。</p>
+<p>看起来只是一次简单的旋转，但它几乎牵动推理引擎的每一环——批量输入怎么 padding、分块 prefill 怎么接上已有 KV cache、长上下文扩展时换了哪套频率，只要有一处没对上号，同一对 token 算出来的相位就会错位。很多时候，短输入跑得好好的，一到长文本或分块推理就开始失准，根子就在这里。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#rotation">从二维旋转推导相对位置</a></li><li><a href="#frequencies">一个头中的不同距离刻度</a></li><li><a href="#cache">分块输入怎样接上已有缓存</a></li><li><a href="#layout">把位置和张量轴接到同一个实现</a></li><li><a href="#extension">长上下文怎样改变频率</a></li><li><a href="#engineering">长序列故障的三条检查路径</a></li><li><a href="#exercises">计算与排错练习</a></li><li><a href="#lab">把错误位置变成可复现的实验</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
 <h2 id="rotation">从二维旋转推导相对位置</h2>
-<p>取一个二维向量 \(x=[x_0,x_1]^\top\)。位置 \(m\) 对应角度 \(m\omega\)，其中 \(\omega\) 的单位是弧度/位置。旋转后：</p>
+<p>先看最简单的二维情况。拿一个二维向量 \(x=[x_0,x_1]^\top\)，假设它落在位置 \(m\)，我们就把它逆时针转过角度 \(m\omega\)（\(\omega\) 是每往前走一个位置转动的弧度）：</p>
 $$R(m\omega)x=\begin{bmatrix}\cos(m\omega)&-\sin(m\omega)\\\sin(m\omega)&\cos(m\omega)\end{bmatrix}\begin{bmatrix}x_0\\x_1\end{bmatrix}.$$
-<p>旋转矩阵保持向量长度。Query 位于 \(m\)、key 位于 \(n\)，先分别旋转，再做点积：</p>
-$$\big(R(m\omega)q\big)^\top R(n\omega)k=q^\top R((n-m)\omega)k.$$
-<p>中间用到了 \(R(m\omega)^\top R(n\omega)=R((n-m)\omega)\)：先抵消 query 的旋转，再看 key 多转了多少。因此在内容向量固定时，同时给两个位置加上相同偏移，点积保持不变。</p>
-<figure class="article-figure" id="rotation-demo"><h3>两根向量一起旋转，夹角保持不变</h3><p>q、k 的初始向量都是 [1,0]，频率为 π/6。Query 位置为 m，key 位置为 m−2，二者相距 2 个位置。</p><label>Query 位置 m <input id="rope-position" type="range" min="2" max="14" step="1" value="3"><output id="rope-position-value"></output></label><svg viewBox="0 0 420 250" role="img" aria-label="旋转后的 query 与 key 向量"><circle cx="210" cy="120" r="88" fill="none" stroke="var(--border)"/><path d="M110 120H310M210 20V220" stroke="var(--border)"/><line id="query-line" x1="210" y1="120" stroke="var(--accent)" stroke-width="4"/><line id="key-line" x1="210" y1="120" stroke="var(--accent-2)" stroke-width="4"/><circle id="query-dot" r="5" fill="var(--accent)"/><circle id="key-dot" r="5" fill="var(--accent-2)"/><text x="10" y="240">紫：query　橙：key；圆半径表示单位长度</text></svg><div class="figure-metric" id="rotation-result"></div></figure>
-<p>在图的初始状态，\(m=3,n=1\)。旋转后的 query 为 \([0,1]\)，key 为 \([\sqrt3/2,1/2]\)，点积为 0.5。若这是维度 \(d=2\) 的完整 attention 头，缩放后的分数为 \(0.5/\sqrt2\approx0.353553\)。Softmax 随后把这个分数与其他可见 key 的分数一起归一化。</p>
+<p>旋转是正交变换，不改变向量长度，还满足 \(R(\theta)^\top=R(-\theta)\) 和角度叠加 \(R(\alpha)R(\beta)=R(\alpha+\beta)\)。所以当位置 \(m\) 的 query 和位置 \(n\) 的 key 各自旋转后再做点积，绝对位置会直接抵消掉：</p>
+$$\big(R(m\omega)q\big)^\top R(n\omega)k = q^\top R(m\omega)^\top R(n\omega)k = q^\top R\big((n-m)\omega\big)k.$$
+<p>几何上很好理解：\(R(m\omega)^\top\) 先把 query 转回原点，剩下的就只是 key 相对 query 多转了多少角度。只要内容向量 \(q,k\) 不变，给两个位置同时加上任意偏移，夹角不变，点积也就纹丝不动。</p>
+<figure class="article-figure" id="rotation-demo"><h3>两根向量一起转，夹角保持不变</h3><p>初始时 \(q=k=[1,0]\)，频率 \(\omega=\pi/6\)。拖动滑块改变 query 位置 \(m\)，key 始终落在 \(m-2\)，两者永远相距 2 个位置。</p><label>Query 位置 m <input id="rope-position" type="range" min="2" max="14" step="1" value="3"><output id="rope-position-value"></output></label><svg viewBox="0 0 420 250" role="img" aria-label="旋转后的 query 与 key 向量"><circle cx="210" cy="120" r="88" fill="none" stroke="var(--border)"/><path d="M110 120H310M210 20V220" stroke="var(--border)"/><line id="query-line" x1="210" y1="120" stroke="var(--accent)" stroke-width="4"/><line id="key-line" x1="210" y1="120" stroke="var(--accent-2)" stroke-width="4"/><circle id="query-dot" r="5" fill="var(--accent)"/><circle id="key-dot" r="5" fill="var(--accent-2)"/><text x="10" y="240">紫：query　橙：key；圆半径表示单位长度</text></svg><div class="figure-metric" id="rotation-result"></div></figure>
+<p>拿初始状态 \(m=3,n=1\) 手算一遍：query 转过 \(\pi/2\) 变成 \([0,1]\)，key 转过 \(\pi/6\) 变成 \([\sqrt3/2,1/2]\)，两者夹角 \(60^\circ\)，点积刚好是 \(0.5\)。如果这就是一个 \(d=2\) 的完整注意力头，除以缩放因子 \(\sqrt2\) 后，送进 softmax 的分数就是 \(0.5/\sqrt2\approx0.353553\)。不管滑块往右拖多远，只要位置差保持 2，这个数字都不会变。</p>
 <h2 id="frequencies">一个头中的不同距离刻度</h2>
-<p>RoPE 在实际旋转的偶数维度 \(\htmlData{symbol=rotary-dim}{d_r}\) 内，每两维组成一对。第 \(j\) 对使用频率 \(\omega_j=b^{-2j/d_r}\)，\(j=0,\ldots,d_r/2-1\)，\(b\) 是频率底数。若 \(d_r=8,b=10000\)，四对频率为 1、0.1、0.01、0.001。高频对更敏感地分辨近邻，低频对在更长距离上缓慢变化。</p>
-<p>通道布局是实现契约的一部分。相邻配对使用 (0,1)、(2,3)、(4,5)、(6,7)，半区配对使用 (0,4)、(1,5)、(2,6)、(3,7)。两者通过通道置换可以互相转换，转换时投影权重的输出顺序和 cos/sin 展开也要同步。替换 kernel 后若所有位置都偏离参考，先用二维单位向量逐对检查配对和旋转方向。</p>
+<p>真实模型的注意力头不止二维。RoPE 会从头内选出参与旋转的 \(\htmlData{symbol=rotary-dim}{d_r}\) 个通道（必须是偶数），两两配成 \(d_r/2\) 个独立的二维平面，第 \(j\) 对通道的频率按几何级数递减：</p>
+$$\omega_j = b^{-2j/d_r}, \qquad j=0,1,\ldots,\frac{d_r}{2}-1,$$
+<p>其中 \(b\) 是频率底数（经典取值 \(10000\)）。拿 \(d_r=8,b=10000\) 举例，四对通道的频率分别是 \(1, 0.1, 0.01, 0.001\)——就像一块多指针的钟表，高频通道每走一步就转过很大角度，专门分辨紧挨着的近邻 token；低频通道转得极慢，负责在几百上千个 token 的跨度里记录远距离相对位置。</p>
+<p>写进代码时，两两怎么配对有两种常见布局：<strong>相邻配对</strong>把 \((0,1),(2,3),(4,5),(6,7)\) 凑成对，<strong>半区配对</strong>则把前后两半拆开，配成 \((0,4),(1,5),(2,6),(3,7)\)。数学上两者只差一次通道置换，但工程上必须前后统一——换了布局，投影权重的输出通道顺序和 \(\cos/\sin\) 的广播方式都得同步改。如果刚换完一个新 kernel 就发现所有位置的输出全偏了，先塞几个二维单位向量进去，逐对核对配对顺序和旋转正负号。</p>
 <pre><code># x: [tokens, heads, rotary_dim]，相邻配对
 phase = positions[:, None, None] * inv_freq[None, None, :]
 a, b = x[..., 0::2], x[..., 1::2]
 y[..., 0::2] = a * cos(phase) - b * sin(phase)
 y[..., 1::2] = a * sin(phase) + b * cos(phase)</code></pre>
-<p>这里 positions 的长度等于本次输入 token 数，频率向量长度为 \(d_r/2\)，中间的单元素轴让所有头共享位置。使用 partial RoPE 时，旋转前 \(d_r\) 维，再拼接保留的其余通道；attention 分数的缩放按模型定义的完整头维度处理。</p>
+<p>上面这段代码对应相邻配对：<code>positions</code> 的长度等于本次输入的 token 数，<code>inv_freq</code> 长度为 \(d_r/2\)，中间补出单元素轴后，同一位置的所有头就会共享同一组相位。如果模型用了 partial RoPE（只旋转前 \(d_r\) 维），未旋转的通道直接原样拼回去即可；不过算注意力分数时，缩放因子仍按模型定义的完整头维度计算。</p>
 <h2 id="cache">分块输入怎样接上已有缓存</h2>
-<p>假设已有 \(P=3\) 个历史位置，新 chunk 含 2 个 token。新的逻辑位置是 [3,4]，分别决定 Q、K 的旋转角度。位置 3 可读 key 0 到 3，位置 4 可读 key 0 到 4。新 chunk 的局部数组索引是 [0,1]，映射到逻辑位置时需要加上缓存前缀长度。</p>
-<figure class="article-figure" id="position-demo"><h3>位置继续增长，物理槽位循环使用</h3><p>滑动窗口容量为 4。每格显示实际槽位以及其中保存的逻辑位置，紫色框表示本步写入。</p><div class="diagram-row" id="ring-slots"></div><div class="figure-metric" id="ring-result"></div></figure>
-<p>图中的 position id 始终递增，实际写入地址按 \(\mathrm{slot}=m\bmod4\) 计算。旋转使用逻辑位置 \(m\)，attention 按逻辑位置判断可见性，再通过槽位或页表找到 K/V。<a href="/posts/paged-attention/">分页缓存</a>改变的是最后这一步地址映射。</p>
-<p>批量输入还会增加 padding。对 mask=[0,0,1,1,1] 的左填充请求，可以用 <code>cumsum(mask)-1</code> 为有效 token 构造位置 [0,1,2]，padding 位置填安全占位值。随后把真实 token 的位置与引擎的 <code>cache_position</code> 分开核对：一些接口把后者定义为缓存写入坐标。验证目标是短请求单独运行和组 batch 运行时，有效位置的结果一致。</p>
+<p>推理很少一次性把整段上下文算完。无论是分块 prefill 还是逐 token decode，每次送进来的都只是新增的一小段，必须严丝合缝地接在已有 KV cache 后面。打个比方：缓存里已经存了 \(P=3\) 个历史 token（位置 0、1、2），现在新来一个长度 2 的 chunk，它在当前张量里的局部下标是 \([0,1]\)，但加上前缀偏移 \(P\) 后，真正的<strong>逻辑位置</strong>是 \([3,4]\)。Q 和 K 都得按 \([3,4]\) 旋转，causal mask 也要跟着对齐——位置 3 能看到 key 0 到 3，位置 4 能看到 key 0 到 4。</p>
+<figure class="article-figure" id="position-demo"><h3>逻辑位置一路递增，物理槽位循环复用</h3><p>假设滑动窗口容量为 4。每个格子标出的是物理槽位以及当前存进去的逻辑位置，紫框表示本步刚刚写入的位置。</p><div class="diagram-row" id="ring-slots"></div><div class="figure-metric" id="ring-result"></div></figure>
+<p>一旦引入滑动窗口或显存池，逻辑位置和物理存储地址就会彻底脱钩。就像上图演示的，逻辑位置 \(m\) 一路递增，但实际写进哪个槽位要按 \(\mathrm{slot}=m\bmod 4\) 循环取模。分清两件事就不会乱：<strong>RoPE 旋转和因果掩码只认逻辑位置 \(m\)</strong>，至于数据落在哪个物理槽位或显存页，那是读写 K/V 时才查的地址账。<a href="/posts/paged-attention/">分页缓存</a>改动的也只是最后这一步地址映射，从来不改逻辑位置。</p>
+<p>把长短不一的请求拼成一个 batch 时，还得额外处理 padding。拿 <code>mask=[0,0,1,1,1]</code> 的左填充请求来说，如果直接拿列下标 \([0,1,2,3,4]\) 当位置，有效 token 就会凭空多出 2 个位置的偏移；正确做法是用 <code>cumsum(mask)-1</code> 给有效 token 算出连续位置 \([0,1,2]\)，再把 padding 位填上不会越界的安全占位值。另外，很多框架里同时存在真实 token 位置和 <code>cache_position</code> 两个参数，后者常常只表示缓存写入坐标，核对时别混成一回事。最靠谱的回归校验，就是把一条短请求单独跑一遍，再跟长请求组 batch 跑一遍，两边有效位置的输出必须完全一致。</p>
 <h2 id="layout">把位置和张量轴接到同一个实现</h2>
-<p>多数错误来自“公式相同，数组约定不同”。假设一个向量为 [1,2,3,4]，角度的 sin=1、cos=0。相邻配对的输出为 [−2,1,−4,3]，半区配对的输出为 [−3,−4,1,2]。这个四维例子能快速判断 checkpoint 的投影顺序与旋转 kernel 是否一致，随后再加入多个头、多个 batch 和不同位置。</p>
-<p>位置数组也要跟请求一起走。两条请求的有效长度分别为 5 和 9，一轮 decode 的新位置分别是 5 和 9；调度器把它们放进同一张量时，每条请求使用自己的位置。若缓存槽位复用，槽位编号只能用于寻址，逻辑位置由请求状态提供。调试记录可以同时列出 request id、position id、物理 block/slot 和当前 cache 长度，使一次错误能追到具体的映射步骤。</p>
-<p>在计算路径上，sin/cos 通常对同位置的多个头复用。高效 kernel 会把旋转与 Q/K 的布局变换、缓存写入接在一起，减少中间张量落回 HBM 的次数。对短 decode，额外的一次小 kernel launch 也可能很显眼；先确认位置与数值一致，再通过 profiler 比较融合前后的 launch 数、读写字节与每步时间。</p>
+<p>写 RoPE 实现时，绝大多数 bug 都不是公式推错了，而是数组约定没对上。拿四维向量 \([1,2,3,4]\) 转 \(90^\circ\)（\(\sin\theta=1,\cos\theta=0\)）当探针最管用：相邻配对算出来是 \([-2,1,-4,3]\)，半区配对则是 \([-3,-4,1,2]\)。先用这个最小算例把单头、单位置对严，确认 checkpoint 的权重布局和旋转 kernel 是一套口径，再往多头、多 batch 和变长序列上扩，能省掉一大半排查时间。</p>
+<p>到了多请求并发的场景，位置数组必须跟着每条请求走。比如两条请求当前的有效长度分别是 5 和 9，下一轮 decode 时它们的新位置就是 5 和 9；哪怕调度器把它们拼进了同一个输入张量，各自也得按自己的位置查表，绝不能拿 batch 里的统一长度去套。出了问题不好复现时，直接把每步的 request id、position id、物理 block/slot 和当前 cache 长度打在同一行日志里，映射在哪一步脱节一眼就能抓出来。</p>
+<p>计算路径上还有一笔带宽账。同一位置的 \(\cos/\sin\) 可以在所有头之间复用，但如果把 RoPE 单独写成一个独立算子，还是得把 Q、K 从 HBM 读出来再写回去。所以高效 kernel 通常会把 RoPE、Q/K 布局变换和写入 KV cache 融在一次调用里，一方面省掉中间张量往返 HBM 的读写，另一方面在短 decode 阶段少一次小 kernel launch，延迟差距立刻就能看出来。</p>
 <h2 id="extension">长上下文怎样改变频率</h2>
-<p>训练长度为 \(L\) 时，第 \(j\) 对大约经历相位范围 \([0,L\omega_j]\)。例如 \(L=4096,\omega_j=0.001\)，范围约为 4.096 rad；扩展到 16384 后达到 16.384 rad。模型需要学习如何使用扩展后的相位和距离。</p>
-<p>线性插值把目标长度设为 \(L'=sL\)，并使用 \(m'=m/s\)，等价于所有频率除以 \(s\)。当 \(s=4\)，位置 12000 映射到 3000，距离 8 映射到 2。这样扩大了可覆盖的距离，同时改变局部位置的分辨率。</p>
-<p>调整底数会按通道产生不同的拉伸。\(d_r=8\) 时，把底数从 10000 改为 160000，四对新旧频率的比值为 [1,1/2,1/4,1/8]。高频端保持更多局部刻度，低频端承担更大的距离拉伸。加载 checkpoint 时，应一起读取原始窗口、旋转维度、底数和缩放参数。</p>
-<p>YaRN 进一步按频段混合原频率与插值频率。用训练窗口内的转圈数 \(r_j=L\omega_j/(2\pi)\) 判断频段，构造 \(\gamma_j\in[0,1]\)：</p>
+<p>模型只在长度 \(L\) 上训练过，推理时直接往更长处硬外推，为什么会崩？看相位范围就明白了。训练期间，第 \(j\) 对通道只见过 \([0,L\omega_j]\) 这段角度——拿 \(L=4096,\omega_j=0.001\) 来说，训练时最大相位才 \(4.096\text{ rad}\)；上下文一拉到 \(16384\)，相位就会飙到 \(16.384\text{ rad}\)，直接撞进模型从未见过的区间。长上下文扩展的核心，就是把超标的相位拉回或平滑过渡到模型熟悉的范围里，主流做法有三条路：</p>
+<p><strong>线性位置插值（PI）</strong>最直接：目标长度是原来的 \(s\) 倍（\(L'=sL\)），就把所有位置统一缩小成 \(m'=m/s\)，等价于把所有通道的频率都除以 \(s\)。比如 \(s=4\) 时，位置 \(12000\) 缩回 \(3000\)，相位重新落进训练区间；但代价是相邻 token 也被压紧了 4 倍（距离 8 变成 2），高频通道分辨近距离词序的精度跟着变钝。</p>
+<p><strong>调大频率底数</strong>则会按频段错开拉伸幅度。以 \(d_r=8\) 为例，把底数 \(b\) 从 \(10000\) 放大 16 倍到 \(160000\)，各通道新旧频率之比是 \(16^{-2j/8}=2^{-j}\)，四对通道依次拿到 \([1,\,1/2,\,1/4,\,1/8]\)。高频端几乎原封不动，保住局部位置分辨率；低频端拉伸最大，专门负责消化超长距离。</p>
+<p><strong>YaRN</strong> 把这种分频段思路做得更精细：它先算每对通道在原训练窗口里转了几圈，\(r_j=L\omega_j/(2\pi)\)。高频通道在训练时早就转满很多圈，\([0,2\pi)\) 里的每个角度都见全了，直接保留原频率（\(\gamma_j=1\)）；低频通道连一圈都没转完，外推最容易撞墙，老老实实按 \(s\) 做插值（\(\gamma_j=0\)）；中间频段则用 \(\gamma_j\in[0,1]\) 平滑混合：</p>
 $$\omega'_j=\gamma_j\omega_j+(1-\gamma_j)\frac{\omega_j}{s}.$$
-<p>取 \(s=4\)，\(\gamma=0,0.5,1\) 分别给出频率比 0.25、0.625、1。实现还可能采用按频率索引定义的 ramp，以及 attention 幅度调整。若旋转后的 Q、K 都乘以系数 \(a\)，点积就乘以 \(a^2\)；两边各乘 1.1，会把 logits 放大为 1.21 倍。</p>
+<p>取 \(s=4\)，\(\gamma=0,0.5,1\) 对应的频率比分别是 \(0.25,0.625,1\)。工程实现里除了按转圈数 \(r_j\) 划分频段，也有库直接按通道索引做线性过渡；另外 YaRN 还会配合注意力幅度调整，把旋转后的 Q、K 同时乘上系数 \(a\)（相当于点积和 logits 整体放大 \(a^2\) 倍，两边各乘 \(1.1\) 就是 \(1.21\) 倍）来补偿长序列下注意力分布变平的问题。顺带一提，加载支持长上下文的 checkpoint 时，原始窗口 \(L\)、旋转维度 \(d_r\)、底数 \(b\) 和缩放参数必须整套读齐，漏掉任意一项，频率表都会算歪。</p>
 <h2 id="engineering">长序列故障的三条检查路径</h2>
-<p><strong>越过缓存预分配长度才失准。</strong>重点检查 cos/sin 重建。若频率缓冲随模型转换为低精度，扩容重建时会使用已经舍入的频率。把整数位置和原始频率保留在可靠精度中，以 FP32 计算相位与三角函数，最后转换结果；同时比较扩容前后的重叠区。已被低精度舍入的频率再转回 FP32，只能得到舍入后的值，应从配置重新生成频率。</p>
-<p><strong>改变 chunk 大小就改变输出。</strong>逐步打印每次调用的逻辑起止位置、旋转位置、缓存长度和 mask 边界，再与完整前向逐层比较。一个直接反例是 chunk 内每次都用 [0,1,…] 旋转：跨块位置差随之改变。频率固定后，chunk=1、3、5 应给出误差容忍范围内一致的输出。</p>
-<p><strong>运行中切换长度策略后失准。</strong>旧 K 已按旧频率旋转，新 Q 使用新频率，净相位变成 \(n\omega-m\omega'\)。请求开始时固定频率策略最容易保持一致性。若必须更换策略，多层模型需要重建受影响的历史计算，因为旧 hidden state 也已经吸收了旧 attention 的结果。</p>
-<p>位置精度本身也需要测试：FP16 无法区分 2048 和 2049；BF16 在更短的整数范围外就开始出现相邻位置合并。用整数存储逻辑位置，在构造角度时转换为 FP32，能避免把这个信息提前丢掉。容量方面，位置插值保留全部 token；32 层、8 个 KV 头、每头 128 维、BF16 的普通 GQA，每个位置仍需 128 KiB，长度 32768 对应每条序列 4 GiB。</p>
-<p>扩窗的质量评估可以沿着两个坐标做：总长度和目标所在位置。固定同一条待检索事实，把它分别放在开头、中间、结尾，再增加无关文本长度。接着改用需要跨段推理或重复实体消歧的任务。这些任务能同时检查模型的距离分辨能力与扩展后的信息利用率。</p>
-<p>推理性能也随长度变化。生成的第一步要为全部 prompt 计算 Q/K/V；后续每轮还要读取可见历史。频率扩展只决定位置表示，容量与带宽需要用实际 token 数重新计算。若窗口从 8K 扩到 32K，固定 batch 的普通 GQA KV 容量增长四倍，长历史 decode 的读取量也随之增长。服务端可以结合分页缓存、请求准入和上下文预算控制峰值。</p>
+<p><strong>越过缓存预分配长度才失准。</strong>优先查 \(\cos/\sin\) 缓存的动态扩容。最常见的坑是把频率缓冲跟着模型权重一起转成了低精度，等序列超过初始预分配长度需要重建三角函数表时，用的就是已经被舍入坏掉的频率；而且舍入过的频率再转回 FP32 也救不回来，只能从配置重新生成。稳妥的做法是：逻辑位置用整数存，原始频率、相位和三角函数全程在 FP32 里算，最后一步再转回模型精度，扩容前后顺手比对一下重叠区是否一致。顺便别把位置本身提前转成低精度——FP16 到 2048 以后就分不清 2048 和 2049，BF16 甚至从 256 往上就开始合并相邻整数。</p>
+<p><strong>改变 chunk 大小就改变输出。</strong>多半是每个 chunk 里都错误地拿局部下标 \([0,1,\ldots]\) 去旋转，导致跨块之间的相对位置差全乱了。排查时把每次调用的逻辑起止位置、实际传给 RoPE 的位置、当前缓存长度和 mask 边界逐层打出来，跟整段不分块前向逐层对账。只要频率固定，chunk 设为 1、3、5 的输出在数值误差内必须完全一致。</p>
+<p><strong>运行中切换长度策略后失准。</strong>旧 K 已经按旧频率 \(\omega\) 转完了，新 Q 一旦换成新频率 \(\omega'\)，净相位就会变成 \(n\omega-m\omega'\)，相对位置性质直接失效。所以最省心的做法是在请求一开始就固定频率策略；如果真要中途切换，也不能只把旧 K 重转了事——多层模型里，前层注意力的变化已经写进了后续各层的 hidden state，必须把受影响的历史前向整段重算。</p>
+<p>最后还有一笔容易被忽略的显存与带宽账：<strong>RoPE 缩放只改了位置表示，并没有少存哪怕一个 token。</strong>拿一个 32 层、8 个 KV 头、每头 128 维的 BF16 GQA 模型算，每个位置仍要占 \(128\text{ KiB}\)；上下文从 8K 扩到 32K，单条序列的 KV cache 直接翻 4 倍到 \(4\text{ GiB}\)。不光显存吃紧，prefill 要为全部 prompt 算 Q/K/V，decode 每生成一步还要把整段历史 KV 从显存扫一遍，带宽压力同样按真实 token 数往上走。</p>
+<p>验证扩窗到底有没有真正生效，别只看困惑度，最好沿「总长度 × 目标位置」两个维度做测试：把同一条待检索事实分别塞进长文的开头、中间和结尾，逐步拉长无关文本，看看会不会在中段漏检；再补上跨段推理或重复实体消歧任务，才能真正摸清模型在长距离上的分辨力和信息利用率。</p>
 <h2 id="exercises">计算与排错练习</h2>
-<div class="article-exercise"><h3>1. 共同平移之后的点积</h3><p>q=k=[1,0]，ω=π/6，query 在 3、key 在 1。两者同时加 7 后，未缩放点积是多少？</p><details><summary>展开解答</summary><p>位置差保持 −2，点积为 cos(−π/3)=0.5。若完整头维度为 2，再除以 √2，分数约为 0.353553。</p></details></div>
-<div class="article-exercise"><h3>2. 插值与缓存容量</h3><p>训练窗口 4096，线性插值扩展到 16384。位置 12000 映射到哪里？若每 token 的 KV 为 128 KiB，新窗口占多少？</p><details><summary>展开解答</summary><p>缩放因子 s=4，映射位置为 3000。实际 token 数仍为 16384，缓存为 16384×128 KiB=2 GiB。</p></details></div>
-<div class="article-exercise"><h3>3. 第二块的位置</h3><p>前一 chunk 长度为 5，后一 chunk 长度为 3。写出后一块的 RoPE 位置及三行 causal mask 的最后可见位置。</p><details><summary>展开解答</summary><p>RoPE 位置为 [5,6,7]，三行分别可读到 key 5、6、7。mask 形状为 3×8，判断条件是 key_pos≤query_pos。</p></details></div>
-<div class="article-exercise"><h3>4. 切换频率后怎样复用历史</h3><p>一个多层 decoder 生成途中从 ω 切换到 ω/4，只把旧 K 重新旋转能得到新配置的完整前向结果吗？</p><details><summary>展开解答</summary><p>完整一致性要求重建受影响的历史 hidden state 与各层 K/V。前层 attention 的变化已经进入后层输入。固定单层投影 Q/K/V 的实验可以隔离旋转误差；多层模型的参考应使用新配置重新执行历史前向。</p></details></div>
+<div class="article-exercise"><h3>1. 共同平移之后的点积</h3><p>已知 \(q=k=[1,0]\)，\(\omega=\pi/6\)，原本 query 在位置 3、key 在位置 1。把两个位置同时加 7 之后，未缩放的点积是多少？</p><details><summary>展开解答</summary><p>共同平移不改变相对距离，位置差仍是 \(1-3=-2\)，点积保持 \(\cos(-\pi/3)=0.5\)。如果这是维度 \(d=2\) 的完整注意力头，除以 \(\sqrt2\) 后分数约为 \(0.353553\)。</p></details></div>
+<div class="article-exercise"><h3>2. 插值与缓存容量</h3><p>训练窗口 4096，用线性插值扩展到 16384。位置 12000 会映射到哪里？如果每 token 的 KV 为 128 KiB，填满新窗口要多少显存？</p><details><summary>展开解答</summary><p>缩放因子 \(s=16384/4096=4\)，位置 12000 映射到 \(12000/4=3000\)。但插值不减少实际 token 数，缓存仍按 16384 个 token 算：\(16384\times 128\text{ KiB}=2\text{ GiB}\)。</p></details></div>
+<div class="article-exercise"><h3>3. 第二块的位置</h3><p>第一块 chunk 长度为 5，紧接着送入长度为 3 的第二块。写出第二块的 RoPE 位置，以及三行 causal mask 各自能看到的最后一个 key 位置。</p><details><summary>展开解答</summary><p>第二块接在位置 0–4 后面，RoPE 位置为 \([5,6,7]\)，三行分别可读到 key 5、6、7。整个 mask 形状是 \(3\times 8\)，可见条件为 <code>key_pos ≤ query_pos</code>。</p></details></div>
+<div class="article-exercise"><h3>4. 切换频率后怎样复用历史</h3><p>多层 decoder 生成到一半把频率从 \(\omega\) 切到 \(\omega/4\)，只把缓存里的旧 K 重新旋转一遍，能复现新配置下的完整前向结果吗？</p><details><summary>展开解答</summary><p>不能。单层里如果 Q、K、V 投影固定不动，重转旧 K 确实能对齐这一层的输出；但在多层模型里，前层注意力一旦变了，传入后层的 hidden state 也就全变了，必须用新配置重新跑一遍受影响的历史前向。</p></details></div>
 <h2 id="lab">把错误位置变成可复现的实验</h2>
 <p><a href="/posts/rope-long-context/lab.py" download>下载 NumPy 实验</a>，在保存文件的目录运行：</p><pre><code>python3 -m pip install numpy
 python3 lab.py --tokens 13 --dim 8 --chunk 3 --scale 4</code></pre>
-<p>输出会检查二维矩阵参考、旋转范数、相对位置不变性、完整与分块 KV 一致性，并主动检测位置归零和旧频率残留两类错误。把 chunk 改为 1、5，正确路径仍应通过。再把 scale 改为 1、8，观察错误路径的差值。实验使用单层固定投影和 FP64，便于把索引错误与低精度误差分开定位。</p>
+<p>这个脚本用单层固定投影和 FP64 精度跑通了文里的核心校验：先对照 \(2\times 2\) 旋转矩阵核对向量化实现、保长性和相对位置不变性，再验证整段前向与分块 KV cache 的输出一致；随后故意注入「chunk 内位置归零」和「中途换频后残留旧 K」两类错误，连同 FP16 位置碰撞和 YaRN 频段边界一起抓出来。你可以试着把 <code>--chunk</code> 换成 1 或 5（正确路径始终能过），再把 <code>--scale</code> 调成 1 或 8，看看错位误差是怎么变化的。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2104.09864">RoFormer</a>：旋转位置编码。</li><li><a href="https://arxiv.org/abs/2309.00071">YaRN</a>：频段插值与 attention 幅度调整。</li><li><a href="https://huggingface.co/docs/transformers/internal/rope_utils">Transformers RoPE utilities</a>：缩放配置与实现参数。</li><li><a href="https://github.com/huggingface/transformers/issues/25681">Transformers #25681</a>：4.31.0 中低精度转换与 RoPE 缓存扩容的复现。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
@@ -118,5 +119,5 @@ python3 lab.py --tokens 13 --dim 8 --chunk 3 --scale 4</code></pre>
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

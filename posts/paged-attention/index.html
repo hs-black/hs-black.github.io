@@ -104,9 +104,9 @@
   </header>
   <nav class="series" data-series="systems"></nav>
   <article class="prose">
-    <p>一条请求刚读完 100 个 token，接下来可能只生成 20 个，也可能生成 2000 个。服务端必须保存它的 <a href="/posts/kv-cache/">KV cache</a>，却不知道这段缓存最终会长到哪里。给它预留一个足够大的连续数组，短请求会占着不用的空间；等数组满了再扩容，又可能要搬动已经写好的历史。</p>
-    <p>PagedAttention 把这个问题拆成两件事：<strong>请求认为历史是一条连续序列，显存只负责提供固定大小的块。</strong>一张很小的页表把两者接起来。请求增加一个 token 时，通常只写下一个槽位；跨过块边界时，再申请一块空闲显存。Attention 仍然按原来的逻辑位置计算，只是读取 K、V 前多了一次地址转换。</p>
-    <p>这改变的是缓存的组织方式。分页保持每个 token 的 K/V 元素数和完整 attention 的历史读取范围。容量收益来自更少的预留浪费、更容易复用的空闲块，以及多个请求对相同历史的共享；这些收益再转化成可以容纳的并发和调度空间。</p>
+    <p>一条请求刚读完 100 个 token，接下来可能只生成 20 个，也可能一路吐出 2000 个。服务端必须替它保存 <a href="/posts/kv-cache/">KV cache</a>，却在动手分配显存时根本不知道这段缓存最终会长多长。按最大长度预先圈一块连续数组，短请求就会白白占着大批空位；按当前长度分配、满了再扩容，又免不了反复搬运已经写好的历史。</p>
+    <p>PagedAttention 把这件事拆开处理：<strong>请求眼里历史仍是一条连续序列，显存里实际存的却是固定大小的散块</strong>，中间用一张很小的页表接起来。请求每追加一个 token，大多数时候只要往当前块的下一个槽位里写；跨过块边界，再向空闲池领一块新显存。Attention 依然按原来的逻辑顺序计算，只是去取 K、V 之前多查一次表。</p>
+    <p>分页既不压缩每个 token 的 KV 体积，也不缩减 attention 的上下文视野——它改的纯粹是显存的组织方式。把预留浪费砍掉、让散落的空闲块随时可复用、再允许多个请求共享同一段前缀，省出来的显存就能直接换成更高的并发和更宽松的调度余量。</p>
 
     <nav class="toc" aria-label="文章目录"><b>目录</b><ol>
       <li><a href="#why-pages">连续缓存在哪里浪费</a></li>
@@ -121,26 +121,26 @@
 
     <section id="why-pages">
       <h2>1. 连续缓存在哪里浪费</h2>
-      <p>假设每条请求最多允许 4096 个 token。若一开始就给每条请求分配能装下 4096 个 token 的连续 KV 空间，当前只有 128 个 token 的请求也会占据整份配额。它尚未使用的 3968 个位置不能再分给别人。这是<strong>预留空间与实际长度之间的浪费</strong>，与 attention 的数学计算无关。</p>
-      <p>另一种办法是按当前长度分配，再随着生成扩容。问题在于，请求结束的时间并不一致。显存里会留下大小不同的空洞：总空闲量可能够用，却没有一段足够大的连续空间。重新分配并复制缓存能解决一部分问题，但复制需要时间，也可能产生新旧两份缓存同时存在的峰值。</p>
-      <p>分页把缓存划成等大的物理块，每块容纳固定数量的 token。这里用小写 \(\htmlData{symbol=page-size}{b}\) 表示<strong>每块的 token 数</strong>，例如 \(b=16\)。一个请求的第 0 个逻辑块、第 1 个逻辑块，可以分别位于物理块 5 和物理块 1；它们不需要在显存中相邻。</p>
-      <p>只要空闲池还有一块，任意请求就能拿来扩展。已经写好的块保持原位，页表末尾多一个物理块编号即可。整块之间的分配空洞因而不再要求整理成一段连续区域；但最后一块仍可能装不满，这部分叫<strong>块内碎片</strong>，后面会单独计算。</p>
-      <div class="callout"><p>“按需申请”指从预先建立的 KV 块池中取一块。显存池的物理容量可以早已分配好，请求占用的块数仍然按需增长。</p></div>
+      <p>假设服务允许单条请求最长到 4096 个 token。如果一上来就按上限给每条请求划一块连续 KV 空间，哪怕它此刻只有 128 个 token，也得占满整份配额——剩下的 3968 个槽位只能空着，别的请求完全碰不到。这种按上限硬预留的浪费，在短请求居多的线上流量里往往能吃掉大半显存。</p>
+      <p>那改成按当前长度分配、随着生成动态扩容行不行？麻烦在于各条请求结束的时间参差不齐，进进出出几轮之后，显存里很快就会布满大小不一的空洞：总空闲量明明够用，却凑不出一段足够长的连续空间。靠重新分配加搬运来凑连续，既要花时间拷贝历史，还会在搬运瞬间让新旧两份缓存同时驻留，把显存峰值顶高一截。</p>
+      <p>分页的思路和操作系统虚拟内存如出一辙：把 KV 显存切成等大的物理块，每块固定装 \(\htmlData{symbol=page-size}{b}\) 个 token（比如 \(b=16\)）。请求的第 0 个、第 1 个逻辑块，完全可以分别落在物理块 5 和物理块 1 上，显存里根本不需要挨着。</p>
+      <p>只要空闲池里还剩一块，任何请求跨过块边界时直接领走、把物理块号填到自己页表末尾就行，已经写好的块纹丝不动。这样一来，块与块之间的外部碎片就彻底消失了；剩下的浪费只存在于每条请求还没填满的最后一块，也就是<strong>块内碎片</strong>，第 4 节会专门算这笔账。</p>
+      <div class="callout"><p>这里说的“按需申请”，不是每次都临时去调底层显存分配器，而是从服务启动时就建好的 KV 块池里领一块出来——显存池本身早就向 GPU 划好了，按需增长的是每条请求手里的块数。</p></div>
     </section>
 
     <section id="address" data-math-scope="address">
       <h2>2. 从逻辑位置找到物理地址</h2>
-      <p>先看最小的地址转换。位置编号从 0 开始，\(\htmlData{symbol=position}{t}\) 是请求内部的逻辑 token 位置，\(\htmlData{symbol=page-size}{b}\) 是每块的 token 数。把 \(t\) 除以 \(b\)，商告诉我们去查页表的哪一项，余数告诉我们在块里的哪个槽位：</p>
+      <p>地址转换本身非常简单。位置从 0 开始编号，设 \(\htmlData{symbol=position}{t}\) 是请求内部的逻辑 token 位置，\(\htmlData{symbol=page-size}{b}\) 是每块的 token 数。把 \(t\) 除以 \(b\)，商决定去查页表的哪一项，余数决定落在该块的哪个槽位：</p>
       $$\htmlData{symbol=logical-page}{j}=\left\lfloor\frac{\htmlData{symbol=position}{t}}{\htmlData{symbol=page-size}{b}}\right\rfloor,\qquad
       \htmlData{symbol=offset}{r}=t\bmod b,\qquad
       \htmlData{symbol=physical-page}{p}=\operatorname{page\_table}[j].$$
-      <p class="notation">本式中，\(j\) 是逻辑块编号，\(r\) 是块内偏移，\(p\) 是物理块编号；三者都从 0 开始计数。页表把逻辑块编号映射到物理块编号，块内偏移不变。</p>
-      <p>例如块大小为 4，页表是 <code>[5, 1]</code>。逻辑位置 0～3 在物理块 5，位置 4～7 在物理块 1。读取位置 6 时，先算出 \(j=1\)、\(r=2\)，再查到 <code>page_table[1]=1</code>，最终读取<strong>物理块 1 的槽位 2</strong>。历史顺序由页表项的排列决定。</p>
+      <p class="notation">其中 \(j\) 是逻辑块编号，\(r\) 是块内偏移，\(p\) 是物理块编号，三者都从 0 开始计数。页表只翻译块号，块内偏移原样带到最后。</p>
+      <p>拿 \(b=4\)、页表 <code>[5, 1]</code> 举个例子：逻辑位置 0～3 存在物理块 5，位置 4～7 存在物理块 1。要读位置 6 时，先算 \(j=1\)、\(r=2\)，再查 <code>page_table[1] = 1</code>，最终落在<strong>物理块 1 的槽位 2</strong>。物理块 1 的编号虽然比 5 小，但因为排在页表第 1 项，存的依然是后面的历史——先后顺序完全由页表说了算。</p>
 
       <figure class="fig" id="address-figure">
         <div class="pa-demo" data-demo="address">
           <h3>图 1 · 跟着一个逻辑位置走完查址</h3>
-          <p class="pa-help">固定页表为 [5, 1]，每块 4 个位置。先选择要读取的 token，再按“下一步”观察地址怎样变换。两块显存中的内容始终留在原位。</p>
+          <p class="pa-help">页表固定为 [5, 1]，每块 4 个槽位。选一个想读的逻辑位置，再点“下一步”看地址怎么一步步算出来——两块显存里的数据始终留在原位。</p>
           <div class="pa-request"><label for="address-token">读取逻辑位置</label><select id="address-token" aria-label="选择逻辑 token 位置"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option selected>6</option><option>7</option></select><span>位置编号从 0 开始</span></div>
           <div class="pa-chain">
             <div class="pa-node" data-node="split"><strong>① 按块大小拆开位置</strong><div class="pa-result" id="address-split">6 ÷ 4 → 逻辑块 1，偏移 2</div></div>
@@ -154,41 +154,41 @@
           <p class="pa-caption" aria-live="polite"></p>
           <div class="pa-controls"><button type="button" data-action="prev">← 上一步</button><button type="button" data-action="play">播放</button><button type="button" data-action="next">下一步 →</button><button type="button" data-action="reset">重置</button><output></output><label>回放位置<input type="range" min="0" max="3000" value="0" aria-label="地址转换回放位置"></label></div>
         </div>
-        <figcaption>页表将逻辑位置 6 映射到物理块 1 的槽位 2。RoPE 与 causal mask 使用逻辑位置 6。</figcaption>
+        <figcaption>例如逻辑位置 6 会映射到物理块 1 的槽位 2，但 RoPE 和 causal mask 看到的始终是逻辑位置 6，与物理块号无关。</figcaption>
       </figure>
 
       <h3>再往下一层：算出字节偏移</h3>
-      <p>页表只帮我们找到物理块。块中还有 KV 头与向量维度，因此 kernel 还要继续计算元素偏移。假设某一层的 K 数组采用连续布局 <code>[物理块数, b, Hkv, d]</code>，V 放在另一个同形状数组中。这里 \(\htmlData{symbol=kv-heads}{H_{kv}}\) 是 KV 头数，\(\htmlData{symbol=head-dim}{d}\) 是每个头的维度，\(h\) 和 \(c\) 分别是要读取的头编号与通道编号。</p>
+      <p>页表只帮我们定位到物理块和槽位，块里面还有 KV 头和向量维度，所以 kernel 还要把元素偏移算到底。假设某一层的 K 池按连续布局 <code>[物理块数, b, Hkv, d]</code> 存放（V 存在另一个同形状数组里），其中 \(\htmlData{symbol=kv-heads}{H_{kv}}\) 是 KV 头数，\(\htmlData{symbol=head-dim}{d}\) 是每头维度，\(h\) 和 \(c\) 分别是要读的头编号与通道编号，那么元素偏移就是：</p>
       $$\operatorname{element\_offset}=((\htmlData{symbol=physical-page}{p}\,\htmlData{symbol=page-size}{b}+\htmlData{symbol=offset}{r})\,\htmlData{symbol=kv-heads}{H_{kv}}+h)\,\htmlData{symbol=head-dim}{d}+c.$$
-      <p>仍然读取逻辑位置 6，但这次取 KV 头 1、通道 3。令每块 4 token、KV 头数为 2、头维度为 4，则元素偏移是 \(((1\times4+2)\times2+1)\times4+3=55\)。BF16 每元素 2 字节，所以地址是 <code>K 数组首地址 + 110 B</code>。这是这个教学布局的结果；真实 kernel 可以改变轴顺序或向量化布局，但必须保留同一个逻辑映射。</p>
-      <p>因此，“页表看起来正确”还不够。把 KV 头数与 query 头数混用、把字节 stride 当成元素 stride，都会读到错误数据。这也是地址公式要把每个轴写清楚的原因。</p>
+      <p>继续读逻辑位置 6，这次取 KV 头 1、通道 3。设 \(b=4\)、\(H_{kv}=2\)、\(d=4\)，代入得元素偏移 \(((1\times4+2)\times2+1)\times4+3=55\)。BF16 每个元素占 2 字节，最终地址就是 <code>K 数组首地址 + 110 B</code>。</p>
+      <p>实际写 kernel 时，光页表映射对还不够——GQA 下把 KV 头数误写成 query 头数，或者把字节 stride 当成元素 stride，照样会读出一堆错位的数据。真实推理引擎还会为了向量化访存重排块内的轴顺序（第 4 节会看一个具体布局），但无论轴怎么换，逻辑位置到物理槽位的映射规则始终不变。</p>
     </section>
 
     <section id="attention" data-math-scope="attention">
       <h2>3. 散落的 KV 怎样计算同一个 attention</h2>
-      <p>缓存放散了，最直接的做法是每轮先把它们重新拼成一个连续数组，再运行原来的 attention。这个办法适合写正确性参考，却又引入了一遍历史数据复制。PagedAttention 的关键是让 kernel <strong>沿页表直接读取各个物理块</strong>，边读边算，避免为了调用 attention 而先拼回完整历史。</p>
-      <p>数学上，当前 query 看到的仍是同一组 key 和 value。对一个 query 头，用 \(\htmlData{symbol=score}{z_i}\) 表示它与第 \(i\) 个 key 点积、缩放并加上 mask 后的分数，\(\htmlData{symbol=value}{v_i}\) 表示对应的 value 向量。Attention 输出是：</p>
+      <p>缓存打散之后，最偷懒的做法当然是每轮先把散块拼回一个连续数组，再调原来的 attention。这拿来写正确性基准很方便，真放到线上却等于白做一遍整段历史的显存拷贝。PagedAttention 的关键就是省掉这步拼接：让 kernel <strong>顺着页表直接扫过各个物理块</strong>，边读边算。</p>
+      <p>数学上，当前 query 看到的依然是同一组 key 和 value。对单个 query 头，记 \(\htmlData{symbol=score}{z_i}\) 为它和第 \(i\) 个 key 点积、缩放并加上 mask 后的标量分数，\(\htmlData{symbol=value}{v_i}\) 为对应的 value 向量，attention 输出就是：</p>
       $$\htmlData{symbol=output}{y}=\frac{\sum_i e^{\htmlData{symbol=score}{z_i}}\,\htmlData{symbol=value}{v_i}}{\sum_i e^{z_i}}.$$
-      <p class="notation">本式的求和覆盖当前 query 能看到的所有有效逻辑位置。\(z_i\) 是一个标量分数，\(v_i\) 和输出 \(y\) 是向量；图 2 会先用只有一个通道的 value，把每一步算成普通数字。</p>
-      <p>页表只改变这些 \((z_i,v_i)\) 在内存中的取出位置，不改变求和对象。只要 mask 与数值归一化正确，分页结果就应与连续布局一致。但“每个块分别做 softmax，再把输出平均”并不正确：各块贡献的概率总量通常不同，不能给它们相同的权重。</p>
+      <p class="notation">求和覆盖当前 query 能看到的所有有效逻辑位置。\(z_i\) 是标量，\(v_i\) 和输出 \(y\) 是向量；后面的图 2 为了方便心算，先把 value 简化成单通道标量。</p>
+      <p>换句话说，页表改的只是去哪儿取 \((z_i, v_i)\)，求和本身一点没变——只要 mask 和归一化正确，结果就必须和连续布局一模一样。唯一容易想偏的地方在于：<strong>不能每个块各自算完 softmax，再把局部输出直接求平均</strong>。因为不同块里分数的量级通常不同，它们在全局分母里占的权重并不均等。</p>
 
       <h3>用一个反例看清归一化在哪里</h3>
-      <p>假设两个块分别含两个位置，四个分数为 \([0,\ln2,\ln3,\ln4]\)，对应的标量 value 为 \([2,4,6,8]\)。指数化后是 \([1,2,3,4]\)，全部权重的和为 10，所以正确输出是：</p>
+      <p>看一个一眼能心算的例子：两个块各装 2 个位置，四个分数依次是 \([0,\ln2,\ln3,\ln4]\)，对应的标量 value 是 \([2,4,6,8]\)。取指数后权重是 \([1,2,3,4]\)，总和为 10，所以正确答案是：</p>
       $$y=\frac{1\times2+2\times4+3\times6+4\times8}{1+2+3+4}=6.$$
-      <p>若只看第一块，它的局部输出是 \(10/3\)；第二块的局部输出是 \(50/7\)。二者等权平均得到约 5.238，已经不是 6。正确合并应给两块分别分配 \(3/10\) 和 \(7/10\) 的总概率，因为它们在全局分母中贡献了 3 和 7。</p>
+      <p>如果两块各自做 softmax，第一块的局部输出是 \(10/3\)，第二块是 \(50/7\)，等权平均只会得到约 5.238，离 6 差了一截。原因很直接：第一块在全局分母 10 里只贡献了 3，第二块贡献了 7，合并时必须分别按 \(3/10\) 和 \(7/10\) 加权才对。</p>
 
       <h3>怎样不保存所有分数，也能合并结果</h3>
-      <p>稳定 softmax 会先减去最大分数，避免直接计算过大的指数。对一个已经处理的块，保留三个量就够了：最大分数 \(\htmlData{symbol=maximum}{m}\)、减去该最大值后的指数和 \(\htmlData{symbol=denominator}{\ell}\)，以及同样缩放后的 value 加权和 \(\htmlData{symbol=numerator}{u}\)。</p>
+      <p>为了既不溢出、又不用把所有块的分数都攒下来再统一算分母，我们可以借用数值稳定 softmax 的减最大值技巧：每扫完一个块，只留下三个统计量——最大分数 \(\htmlData{symbol=maximum}{m}\)、减去 \(m\) 后的指数和 \(\htmlData{symbol=denominator}{\ell}\)，以及同样缩放后的 value 加权和 \(\htmlData{symbol=numerator}{u}\)：</p>
       $$m=\max_i z_i,\qquad \ell=\sum_i e^{z_i-m},\qquad u=\sum_i e^{z_i-m}v_i.$$
-      <p>这里 \(m\) 和 \(\ell\) 是标量，\(u\) 与 value 同维度；处理完所有块后，输出就是 \(y=u/\ell\)。要合并两个状态 \((m_1,\ell_1,u_1)\) 和 \((m_2,\ell_2,u_2)\)，先把二者换到同一个最大值 \(m=\max(m_1,m_2)\) 下，再相加：</p>
+      <p>这里 \(m\) 和 \(\ell\) 是标量，\(u\) 与 value 同维度；所有块都扫完之后，最终输出就是 \(y=u/\ell\)。要合并两块的状态 \((m_1,\ell_1,u_1)\) 和 \((m_2,\ell_2,u_2)\)，只需先取共同最大值 \(m=\max(m_1,m_2)\)，把两边换到同一基准下再相加：</p>
       $$\ell=e^{m_1-m}\ell_1+e^{m_2-m}\ell_2,$$
       $$u=e^{m_1-m}u_1+e^{m_2-m}u_2,\qquad y=u/\ell.$$
-      <p>缩放因子来自指数运算的恒等式。第一块原本保存的是“减去 \(m_1\) 后的和”，乘 \(e^{m_1-m}\) 正好把它改成“减去 \(m\) 后的和”。分子和分母同时换尺度，最终比值不变。这与 <a href="/posts/flash-attention/">FlashAttention 的在线 softmax</a> 使用的是同一条恒等式；分页解决存储地址，在线合并解决分块计算后的归一化。</p>
+      <p>缩放因子其实就是一条初等指数恒等式：\(e^{z_i-m_1}\cdot e^{m_1-m}=e^{z_i-m}\)。第一块原本是以 \(m_1\) 为基准算出来的和，乘上 \(e^{m_1-m}\) 就无痛切换到了统一基准 \(m\)；分子和分母同乘这个因子，比值丝毫不变。这和 <a href="/posts/flash-attention/">FlashAttention 的在线 softmax</a> 用的是同一条恒等式——分页管的是去哪儿读块，在线合并管的是读完块怎么拼回精确的全局 softmax。</p>
 
       <figure class="fig" id="merge-figure">
         <div class="pa-demo" data-demo="merge">
           <h3>图 2 · 两个块怎样合成输出 6</h3>
-          <p class="pa-help">输入始终固定。观察每块的最大值、指数和、加权和，再看第一块怎样从“最大值 ln 2”换到“最大值 ln 4”的尺度。</p>
+          <p class="pa-help">输入分数和 value 固定不变。先看两块各自的局部最大值、指数和与加权和，再看第一块怎样从“基准 ln 2”切换到“基准 ln 4”。</p>
           <div class="pa-chain"><div class="pa-node" data-merge-block="0"><strong>块 A · 逻辑位置 0、1</strong><div>分数：0，ln 2</div><div>value：2，4</div></div><div class="pa-node" data-merge-block="1"><strong>块 B · 逻辑位置 2、3</strong><div>分数：ln 3，ln 4</div><div>value：6，8</div></div></div>
           <table class="pa-numerics"><thead><tr><th>状态</th><th>最大值 m</th><th>指数和 ℓ</th><th>加权和 u</th></tr></thead><tbody><tr data-merge-row="a"><td>块 A</td><td>待计算</td><td>待计算</td><td>待计算</td></tr><tr data-merge-row="b"><td>块 B</td><td>待计算</td><td>待计算</td><td>待计算</td></tr><tr data-merge-row="total"><td>全局</td><td>待合并</td><td>待合并</td><td>待合并</td></tr></tbody></table>
           <div class="pa-wire" aria-hidden="true"><span></span></div>
@@ -196,46 +196,45 @@
           <p class="pa-caption" aria-live="polite"></p>
           <div class="pa-controls"><button type="button" data-action="prev">← 上一步</button><button type="button" data-action="play">播放</button><button type="button" data-action="next">下一步 →</button><button type="button" data-action="reset">重置</button><output></output><label>回放位置<input type="range" min="0" max="4000" value="0" aria-label="分块 softmax 合并回放位置"></label></div>
         </div>
-        <figcaption>第一块换尺度时，指数和从 1.5 变为 0.75，加权和从 5 变为 2.5；二者同乘 1/2。最终全局状态为 (ln 4, 2.5, 15)，输出 15/2.5 = 6。</figcaption>
+        <figcaption>块 A 换尺度时，指数和从 1.5 变为 0.75，加权和从 5 变为 2.5，分子分母同乘 1/2。最终合并出全局状态 (ln 4, 2.5, 15)，输出 15/2.5 = 6。</figcaption>
       </figure>
 
       <h3>最后一块没有填满，不能把空槽当成零分数</h3>
-      <p>若请求只有 6 个有效位置、块大小为 4，第二块只有前两个槽位有效。Attention 可以按块读取，但必须根据<strong>请求的有效逻辑长度</strong>排除后两个槽。空槽的 K/V 即使碰巧都是零，点积分数 0 也会贡献 \(e^0=1\)，把真正位置的概率稀释掉。</p>
-      <p>因此，空槽的分数要被视为 \(-\infty\)，概率贡献为零。对于完全无有效位置的块，直接跳过，或使用“分母为 0”的空状态进行显式分支处理；不要机械计算 \(-\infty-(-\infty)\)，因为那会得到 NaN。这个边界比正常数据流更容易在单元测试中漏掉。</p>
+      <p>假设请求只有 6 个有效 token、块大小为 4，那第二块只有前两个槽是真数据。Kernel 虽然可以整块加载，但必须按请求的<strong>有效逻辑长度</strong>把后两个空槽屏蔽掉——哪怕空槽里的 K/V 恰好全初始化成了 0，点积出来的分数 0 经过指数也会变成 \(e^0=1\)，白白稀释掉真实 token 的注意力权重。</p>
+      <p>所以空槽分数必须直接置为 \(-\infty\)，让它的概率贡献严格归零。要是遇到整块都没有有效位置，直接跳过或对 \(\ell=0\) 的空状态走显式分支，千万别机械地去算 \(-\infty-(-\infty)\)，否则一个 NaN 就会污染整条序列。这种边界在常规测例里最容易漏网。</p>
     </section>
 
     <section id="capacity" data-math-scope="capacity">
       <h2>4. 用页数算容量，而不只数 token</h2>
-      <p>分页后的容量预算有两层：先计算一个 token 的 KV 占多少字节，再计算实际占用了多少个物理块。设模型有 \(\htmlData{symbol=layers}{L}\) 层，每层有 \(\htmlData{symbol=kv-heads}{H_{kv}}\) 个 KV 头，每头 \(\htmlData{symbol=head-dim}{d}\) 维，每元素占 \(\htmlData{symbol=element-bytes}{e}\) 字节；K 与 V 维度相同，全部这些层都保留完整历史。</p>
+      <p>分页之后算显存账要分两步：先算单个 token 的 KV 占多少字节，再按块向上取整算实际占了多少物理块。设模型有 \(\htmlData{symbol=layers}{L}\) 层，每层 \(\htmlData{symbol=kv-heads}{H_{kv}}\) 个 KV 头，每头 \(\htmlData{symbol=head-dim}{d}\) 维，每个元素占 \(\htmlData{symbol=element-bytes}{e}\) 字节（K、V 维度相同，且每层都保留完整历史）：</p>
       $$\htmlData{symbol=token-bytes}{m_{\mathrm{tok}}}=2\,\htmlData{symbol=layers}{L}\,\htmlData{symbol=kv-heads}{H_{kv}}\,\htmlData{symbol=head-dim}{d}\,\htmlData{symbol=element-bytes}{e},\qquad
       \htmlData{symbol=page-bytes}{m_{\mathrm{page}}}=\htmlData{symbol=page-size}{b}\,m_{\mathrm{tok}}.$$
-      <p class="notation">\(m_{\mathrm{tok}}\) 是跨全部缓存层、每 token 的 KV 字节数；\(m_{\mathrm{page}}\) 是同样范围内一组物理块的字节数。\(b\) 仍是每块 token 数，前面的 2 来自 K、V 两份。按层分别建池的实现应对每层单独核算，再考虑各池的约束。</p>
-      <p>例如 \(L=24\)、\(H_{kv}=4\)、\(d=128\)，使用 BF16，每元素 \(e=2\) 字节。于是每 token 占 \(49{,}152\) B，也就是 48 KiB。若每块 16 token，一块就是 768 KiB。这里使用二进制单位：1 KiB = 1024 B，1 GiB = 2³⁰ B。</p>
-      <p>长度为 \(\htmlData{symbol=sequence-length}{S}\) 的请求，不共享块时要分配 \(\lceil S/b\rceil\) 块。上面的模型若当前长度为 1025，块大小为 16，就需要 65 块，实际有 1040 个槽位，其中 15 个尚未使用。它们占据 \(15\times48=720\) KiB；这份尾部浪费不会因页表而消失。</p>
+      <p class="notation">\(m_{\mathrm{tok}}\) 是单个 token 跨全部缓存层的 KV 字节数，\(m_{\mathrm{page}}\) 是跨全部层的一组物理块大小，因子 2 来自 K、V 两份。如果按层各自建池，就对每层单独核算，不乘 \(L\)。</p>
+      <p>代入一个具体配置（本文统一用二进制单位，1 KiB = 1024 B，1 GiB = 2³⁰ B）：\(L=24\)、\(H_{kv}=4\)、\(d=128\)，BF16 下 \(e=2\) 字节，算下来每个 token 占 \(49{,}152\) B，也就是 48 KiB；若 \(b=16\)，一组物理块就是 768 KiB。</p>
+      <p>一条长度为 \(\htmlData{symbol=sequence-length}{S}\) 的独立请求需要 \(\lceil S/b\rceil\) 块。在上面这个模型里，一条长 1025 的请求在 \(b=16\) 下要占 65 块（1040 个槽位），最后一块里空着 15 个槽，白白占掉 \(15\times48=720\) KiB。这就是分页省不掉的块内碎片：</p>
       $$\text{尾部空槽}=\left\lceil\frac{\htmlData{symbol=sequence-length}{S}}{\htmlData{symbol=page-size}{b}}\right\rceil b-S,\qquad 0\le\text{尾部空槽}\le b-1.$$
-      <p>对于多条独立请求，把每条请求向上取整后再相加，不能先把总 token 数相加再取整。长度为 17、32、63 的三条请求，块大小为 4 时，块数为 \(5+8+16=29\)，总共 116 个槽位，实际用了 112 个，浪费 4 个；块大小改成 16 后，块数为 \(2+2+4=8\)，128 个槽位中有 16 个未使用。</p>
+      <p>多条请求一起算时，一定要<strong>先逐条向上取整，再相加</strong>，千万不能把总 token 数加完再除以 \(b\)。比如三条独立请求长度分别是 17、32、63（共 112 token）：\(b=4\) 时要占 \(5+8+16=29\) 块，共 116 个槽，浪费 4 个；换成 \(b=16\) 后占 \(2+2+4=8\) 块，128 个槽里浪费直接涨到了 16 个。</p>
 
       <h3 id="gpu-layout">页内布局怎样配合 GPU 读取</h3>
-      <p>页表决定访问哪个物理块，块内布局决定相邻线程能否读到相邻地址。QK 点积沿头维度累加，value 的加权和沿历史位置累加，这两次归约可以采用不同的存储顺序。</p>
-      <p>一种向量化布局将 K 写成 <code>[块, KV头, d/x, b, x]</code>，V 写成 <code>[块, KV头, d, b]</code>。这里 d 是每头维度，b 是每块 token 数，x 是一组连续加载的元素数。BF16 每元素 2 B，取 x=8 时，一组恰好 16 B；K 中同一 token 的连续分量便于组成点积，V 中连续的历史位置便于沿 token 维度归约。</p>
-      <p>例如 d=128、b=16，一个头的单个 K 块包含 \(128\times16\times2=4096\) B，K 和 V 合计 8 KiB。换一个页大小会同时改变尾部浪费、每块数据量和线程的工作划分。因此选择页大小时，应同时比较容量利用率和 attention kernel 耗时；同一页表算法可以对应多种高效的 GPU 布局。</p>
+      <p>页表只管“去哪找块”，真正决定显存带宽能不能跑满的，是<strong>块内布局</strong>——它决定了同一个 warp 里的相邻线程能不能合并访存。Attention 里有两次归约：算 \(QK^\top\) 沿头维度 \(d\) 累加，算加权 \(V\) 沿历史 token 维度累加，所以 K 和 V 完全可以采用不同的存储顺序。</p>
+      <p>以经典的向量化布局为例，K 写成 <code>[块, KV头, d/x, b, x]</code>，V 写成 <code>[块, KV头, d, b]</code>，其中 \(x\) 是一条向量加载指令一次读进来的元素数。BF16 每元素 2 B，取 \(x=8\) 恰好凑满 16 B 宽加载；K 把同一 token 的相邻通道打包在一起，方便做点积，V 把连续的历史位置排在一起，方便沿 token 维度归约。拿 \(d=128\)、\(b=16\) 算一下，单个 KV 头的一块 K 占 \(128\times16\times2=4096\) B，K 和 V 合计正好 8 KiB。</p>
+
       <h3>块越小越好吗？</h3>
-      <p>小块通常减少尾部空槽，也让共享与回收更细。但相同历史会对应更多页表项、更多块边界，kernel 的访存、工作划分和元数据处理也会变化。大块通常减少这些管理工作，却增加短请求的尾部浪费，并可能扩大一次写时复制需要复制的内容。</p>
-      <p>页大小因而是容量与执行效率的共同选择。先用真实长度分布计算尾部浪费，再比较对应 kernel 在目标 batch、上下文长度下的时间。仅凭“页表更短”或“碎片更少”，都不能直接推出整体服务更快。</p>
-      <p>还要留出权重、激活、通信缓冲、临时 workspace 和运行时占用。若把整张卡的显存都当作 KV 池，算出来的并发没有可执行意义。对于多卡服务，这份账应按<strong>每张卡实际保存的 KV 头与层</strong>计算；头复制、不同层的缓存策略，都可能让简单的“总量除以卡数”失效。</p>
+      <p>既然尾部空槽最多是 \(b-1\)，那把块切小一点——比如干脆设成 \(b=1\)——岂不是零碎片？代价在访存和管理开销上。块越小，同样长度的历史对应的页表就越长，kernel 跨块查表的次数越多，单块里能分给 GPU 线程并行消化的 token 数也越少（太小就凑不出整齐的向量化加载与 warp 归约）。反过来，块太大虽然管理省事，短请求的尾部浪费却立马上来，写时复制的搬运量也会跟着放大。工程上常见的 \(b=16\) 或 \(b=32\)，就是结合线上长度分布与 kernel 访存效率折中出来的结果。</p>
+      <p>算服务并发上限时还要留神一件事：别把整张卡的显存都当成 KV 池，必须先扣掉模型权重、激活、通信缓冲和各类临时 workspace。到了多卡部署，这笔账也要按<strong>单卡实际保存的层和 KV 头</strong>来算——一旦张量并行度大于 \(H_{kv}\) 需要复制 KV 头，或者混合架构里不同层的缓存策略不同，简单拿“总 KV 除以卡数”就会算错。</p>
     </section>
 
     <section id="sharing" data-math-scope="sharing">
       <h2>5. 共享前缀之后，谁可以写入</h2>
-      <p>两条请求若有完全相同的有效前缀，并且模型、adapter、位置与 attention 配置一致，这段前缀对应的 K/V 也相同。它们可以让各自的页表指向同一组物理块。区别在于，<strong>页表属于请求，物理块可以同时被多个请求引用</strong>。</p>
-      <p>共享需要计数。一个物理块的引用计数为 2，意味着仍有两个所有者依赖它，不能因为其中一条请求完成就释放。若缓存管理器还要把这块留给后续请求复用，管理器的持有关系也必须纳入生命周期设计。图中的引用来自两个活动请求，引用归零后块被归还空闲池。</p>
-      <p>完整块里的历史不会再写入，共享比较直接；真正容易出错的是<strong>未填满的共享尾块</strong>。假设一块能装 4 个 token，现在已经存了 3 个。A、B 都指向它，A 想把自己的下一个 token 写进最后一槽。若直接写，B 随后追加自己的 token 时就会覆盖 A 的内容。B 的有效长度仍为 3 时还不会读取这个槽位，但同一个槽位无法同时保存两条分支各自的第 4 个 token。</p>
-      <p>解决办法是写时复制（copy-on-write，COW）：A 先申请一个新块，把旧尾块中有效的 3 个位置复制过去，再让自己的页表改指新块，最后追加 A 的 token。B 保持指向旧块。已经共享的完整前缀块不需要一起复制。</p>
+      <p>两条请求如果共用同一段前缀（比如相同的 system prompt，或者从同一句分叉出的并行采样），只要模型权重、adapter、位置编码与 attention 配置一致，这段前缀算出来的 K/V 就一模一样。没必要存两份，直接让两条请求的页表指向同一组物理块就行——<strong>页表归请求私有，物理块可以多人共享</strong>。</p>
+      <p>一旦共享，释放时就不能谁跑完谁删，必须给每个物理块挂上引用计数。计数为 2 说明还有两个持有者依赖它，其中一条请求结束时只能把计数减 1，归零才能还回空闲池。（如果引擎还开了跨请求的 prefix cache，缓存管理器本身也算一个持有者，不能漏在引用计数之外；下图只画两个活动请求的引用，归零即释放。）</p>
+      <p>已经填满的块只读不写，共享起来很省心；真正容易出岔子的是<strong>还没填满的共享尾块</strong>。假设一块装 4 个 token，现在已经存了 3 个，A 和 B 都指着它。接下来 A 想把自己的第 4 个 token 塞进最后一槽——要是直接原地写，等 B 也生成自己的第 4 个 token 时，两条分支就会撞在同一个槽位上互相覆盖。</p>
+      <p>解决办法和操作系统一样，叫<strong>写时复制（copy-on-write，COW）</strong>：A 先向空闲池申请一个新块，把旧尾块里那 3 个有效位置拷过去，把自己的页表末尾改指新块，最后再追加 A 的新 token；B 继续指着旧块不动。前面那些已经填满的共享前缀块完全不用跟着复制。</p>
 
       <figure class="fig" id="cow-figure">
         <div class="pa-demo" data-demo="cow">
           <h3>图 3 · 共享读取，分开写入</h3>
-          <p class="pa-help">这个小池只有 P2、P5 两个物理块，每块 4 个槽位。p0、p1、p2 是相同前缀，a3、b3 是两条请求后来各自生成的 token。所有符号表示对应 token 的 K/V。</p>
+          <p class="pa-help">这个小池只有 P2、P5 两个物理块，每块 4 个槽位。p0、p1、p2 是共同前缀，a3、b3 是两条请求各自新生成的 token（均代表对应位置的 K/V）。</p>
           <div class="pa-cow-requests"><div><b>请求 A 的页表</b><span id="cow-table-a">[P2]</span></div><div><b>请求 B 的页表</b><span id="cow-table-b">尚未创建</span></div></div>
           <div class="pa-wire" aria-hidden="true"><span></span></div>
           <div class="pa-memory">
@@ -246,17 +245,17 @@
           <p class="pa-caption" aria-live="polite"></p>
           <div class="pa-controls"><button type="button" data-action="prev">← 上一步</button><button type="button" data-action="play">播放</button><button type="button" data-action="next">下一步 →</button><button type="button" data-action="reset">重置</button><output></output><label>回放位置<input type="range" min="0" max="5000" value="0" aria-label="共享与写时复制回放位置"></label></div>
         </div>
-        <figcaption>复制的是要被写入的共享尾块。图中 A 改指 P5 后，P2 的引用从 2 变为 1；B 再写入时已经独占 P2，不需要第二次复制。</figcaption>
+        <figcaption>只有要被写入的共享尾块才会触发复制。A 改指 P5 后，P2 的引用从 2 降到 1；B 再写入时已经独占 P2，直接原地写入，无需第二次复制。</figcaption>
       </figure>
 
-      <p>如果共享块恰好已经填满，情况更简单：A 的下一个 token 直接写进新申请的下一块，旧块继续共享，不需要复制旧块。这就是“逻辑追加”和“原地改写共享尾块”的区别。若引擎只复用填满的 prefix 块，也可以避免跨请求复用未满尾块的这类复杂性；但请求分叉等场景仍需要清楚地定义写入权限。</p>
-      <p>共享也不会把所有 attention 读取合为一次。两个请求的 query 可能不同，仍然各自计算 attention；共享首先减少物理存储和重复前缀计算。能否在某次 kernel 执行里进一步复用缓存读取，还取决于实际执行方式。</p>
+      <p>要是共享的那一块刚好已经填满，事情反而简单：A 直接新领一块来写下一个 token，旧块继续共享，压根不用复制。正因为只有“往未满共享尾块里写”才会触发 COW，不少引擎在做跨请求 prefix caching 时干脆只复用填满的整块，把未满尾块留给各条请求独享；不过只要支持束搜索或并行采样这类请求内部分叉，写入权限和 COW 还是绕不开的。</p>
+      <p>顺带澄清一个常见误解：共享物理块省的是<strong>显存占用</strong>和<strong>重复的 prefill 计算</strong>，并不会自动把两条请求的 decode attention 合并成一次读取。两条请求的当前 query 不同，通常仍要各自读一遍共享块算 attention；要不要在 kernel 层进一步把共享前缀的 KV 复用到片上缓存，得靠专门的共享前缀调度去实现。</p>
     </section>
 
     <section id="implementation">
       <h2>6. 把生命周期写进代码</h2>
-      <p>分页系统至少要同时维护三份状态：请求的页表和有效长度、物理块的引用计数、空闲块集合。它们必须描述同一个事实。只更新页表却忘了减旧块引用，会泄漏；引用归零后提前回收 GPU 仍在读取的块，则可能把另一条请求的新数据当作旧历史读入。</p>
-      <p>追加一个 token 时，可以先判断尾块状态。下面把“块里有几个有效位置”也作为显式元数据；省略模型计算，只展示内存管理顺序：</p>
+      <p>分页系统里至少有三份状态必须时刻咬合：每条请求的页表与有效长度、每个物理块的引用计数，以及空闲块集合。只要有一处对不上就会出事故——更新页表时忘了给旧块减引用，就是显存泄漏；反过来，引用刚归零就把块立刻分给新请求，而 GPU 上旧请求的 kernel 还没读完，结果就是两路请求互相串数据。</p>
+      <p>每次追加一个 token，内存管理器只要按尾块状态走下面几行分支（省去模型计算，只看状态变更顺序）：</p>
       <pre><code>if 没有尾块 or 尾块已满:
     new = allocate()          # 失败时尚未改变请求页表
     page_table.append(new)
@@ -268,14 +267,14 @@ elif refcount[尾块] &gt; 1:
     refcount[old] -= 1
 write_KV(page_table[-1], next_slot)
 valid_length += 1</code></pre>
-      <p>为什么先申请，再改旧引用？因为申请可能失败。若先把旧块引用减掉、甚至释放，再发现没有空闲块，原来的有效状态已经被破坏。CPU 实验中会专门制造这个失败：一个块被两条请求共享，池里没有空块，此时 COW 必须报告容量不足，并保持两个页表、原内容和引用计数完全不变。</p>
-      <p>GPU 上还多了一层时间关系：复制尚未完成时不能开始读取新块；读取旧块的 kernel 尚未完成时不能把它复用给别人。引用计数表达“谁拥有”，event 或其他完成协议表达“谁还在使用”。这两个条件都满足，回收才成立。它们与 <a href="/posts/cuda-streams/">跨 stream 的缓冲区生命周期</a> 是同一个问题。</p>
-      <p>所有活动请求也可能在同一轮跨越块边界。每条请求当前看起来都能继续，下一轮却一起申请新块。调度器需要结合可用块、增长预算和抢占策略作出准入决定。保守预留上界可以避免这类同时增长耗尽容量，但会降低利用率；更积极的策略则需要可靠的等待、重算或换出路径。分页提供可管理的块，调度器据此决定准入和抢占。</p>
+      <p>注意 <code>elif</code> 分支里的顺序：一定要<strong>先 <code>allocate()</code>，成功后再动页表和 <code>refcount</code></strong>。因为分配随时可能失败——要是先把旧块引用减掉甚至释放，紧接着才发现空闲池见底，原请求的有效状态就已经被破坏了。第 9 节的 CPU 实验会专门测这个场景：两个请求共享一块、空闲池归零，此时触发 COW 必须干脆地报容量不足，同时保证两个页表、原数据和引用计数纹丝不动。</p>
+      <p>搬到 GPU 上，光盯住引用计数还不够，还得管住异步执行的时间顺序：拷贝还没完成时不能读新块；读取旧块的 kernel 还没结束时不能把旧块分给别人。引用计数管的是“逻辑上归谁”，event 或流同步管的是“硬件上还在不在用”，两道关都过了才能回收——这本质上和 <a href="/posts/cuda-streams/">跨 stream 的缓冲区生命周期</a> 是同一类同步问题。</p>
+      <p>分页还会暴露一个调度上的极端情况：所有在跑的请求恰好在同一轮跨过块边界。上一轮看着大家都好好的，这一轮却一齐伸手要新块，瞬间把空闲池打穿。调度器因此得在利用率和安全垫之间做取舍：保守一点，给活动请求预留增长余量，代价是显存利用率下降；激进一点，尽量把池子塞满，就必须配好靠谱的兜底路径——真不够块时，把低优先级请求抢占掉（丢弃 KV 稍后重算，或者换出到主机内存）。</p>
     </section>
 
     <section id="diagnosis">
       <h2>7. 结果错了，先检查哪一层</h2>
-      <p>不要一开始就用生成文本判断缓存是否正确。一个错位的 K 向量可能只略微改变分数，argmax 恰好没变，文本仍然看起来正常。更有效的办法是固定输入和权重，比较每一步的 attention 输出或 logits，并从最小输入开始缩小范围。</p>
+      <p>排错时千万别靠肉眼看生成文本来判断缓存对不对。一个错位的 K 向量可能只是把分数稍微拨偏了一点，argmax 碰巧没换词，文本表面上照样通顺。靠谱的做法是固定输入和权重，直接拿每一步的 attention 输出或 logits 和基准对拍，并把输入缩到最小尺寸来缩小范围。</p>
       <div class="table-wrap"><table><thead><tr><th>现象</th><th>优先检查</th><th>最小复现</th></tr></thead><tbody>
         <tr><td>只在跨块后出错</td><td>页表索引、除法/取模、块 stride</td><td>长度 b−1、b、b+1</td></tr>
         <tr><td>只有最后一块出错</td><td>有效长度与空槽 mask</td><td>块大小 4、长度 5 或 6</td></tr>
@@ -283,46 +282,46 @@ valid_length += 1</code></pre>
         <tr><td>分叉后两请求互相影响</td><td>COW、共享尾块、缓存身份</td><td>共享 3/4 满的尾块，再分别追加</td></tr>
         <tr><td>数值正确，运行久了却 OOM</td><td>完成/取消/失败路径的引用释放</td><td>反复创建、分叉、释放，核对空闲数</td></tr>
       </tbody></table></div>
-      <p>再加两个很实用的不变量。第一，空闲块不能同时出现在任何有效页表中；第二，每个物理块的引用数，应等于当前所有拥有者对它的引用总数。对于没有持久 prefix cache 的小实验，全部请求结束后，空闲块数量应回到初始值。实际引擎若保留 prefix cache，要把“仍被缓存持有”与“泄漏”区分开。</p>
-      <p>比较 attention 时，参考路径可以先按逻辑顺序把 K/V 拼回连续数组，显式构造 mask，再做标准 softmax。优化路径通过页表直接读取；二者只共享模型输入，尽量不共享地址转换代码。否则同一个地址错误可能同时出现在实现和“参考”里，让测试错误地通过。</p>
+      <p>写单测时还可以顺手加两条硬不变量：第一，<strong>空闲块绝不能出现在任何活跃页表里</strong>；第二，<strong>每个物理块的引用数必须严格等于所有持有者对它的引用之和</strong>。在没有持久 prefix cache 的实验里，全部请求跑完后，空闲块数必须一分不差地回到初始值；如果开了 prefix cache，排查泄漏时则要把“被缓存合法扣留的块”单独扣出来算。</p>
+      <p>对拍 attention 时，参考路径大可以写得笨一点：先按逻辑顺序把 K/V 拼回连续数组，显式构造 mask，再走标准 softmax；优化路径再沿页表直读。关键是<strong>两条路径只共享输入，不要共享地址转换代码</strong>——不然偏移算错的 bug 会同时潜伏在实现和参考里，单测全绿，线上照样算错。</p>
       <h3 id="async-readers">外部缓存接入后，引用还要覆盖异步读者</h3>
-      <p>如果冷启动的结果正常，打开外部 prefix cache、运行一段时间后才出现结果漂移，可以沿着块的生命周期检查：后台任务何时开始读取 GPU 数据，请求何时被抢占，物理块何时被重新分配。页表和哈希都正确时，后台任务仍可能在物理块已经改归另一条请求后，读出新请求的 K/V，再把它存到旧缓存键下。</p>
-      <p>解决这类竞争需要把在途搬运纳入所有权。提交异步读取时持有块，等待完成事件后释放；或者先把有效数据复制到具有独立寿命的 staging buffer。请求取消、抢占和正常完成都要经过这套释放协议。调试时给块分配增加 generation 编号，同时记录任务提交、完成、归还、重新分配四类事件；这样一次错误命中能追溯到具体的复用时刻。</p>
+      <p>接入外部 prefix cache（比如把冷块异步卸载到主机内存或外部存储）后，常会碰到一类极隐蔽的问题：冷启动完全正常，跑上一阵子就开始输出漂移。这多半是异步读取和块回收撞了车——后台卸载任务刚去读某块 GPU 显存，还没来得及拷完，原请求被抢占或结束，这块物理显存立刻被分给了新请求。结果页表没错、哈希也没错，后台任务却把新请求的 K/V 塞进了旧缓存键底下，污染了后面的每一次命中。</p>
+      <p>根治办法是把<strong>在途搬运也纳入所有权</strong>：异步读取提交前先给块加引用（pin 住），等完成事件触发后再释放；或者干脆先拷进一块生命周期独立的 staging buffer。而且不管请求是正常结束、主动取消还是中途被抢占，都必须走同一套释放协议。排查这类偶发竞争时，可以给每次块分配加上单调递增的 generation 编号，把任务提交、完成、归还、重分配四类事件打进日志，一次错误命中就能直接对上具体的复用时刻。</p>
       <h3 id="preemption">缓存池频繁满：把抢占次数和尾延迟一起看</h3>
-      <p>当空闲块反复降到零，服务仍能输出，但长请求的尾延迟突然上升，检查抢占与重算计数。重算会重新执行已处理的前缀，占用计算与调度预算。先固定请求长度分布，降低活动请求上限，观察抢占次数和 P99 延迟是否同步下降；再根据剩余显存调整 KV 池预算。比较配置时一起记录有效吞吐、等待队列和峰值占用，才能判断容量增加带来的实际收益。</p>
+      <p>如果监控里看到空闲块反复跌到零，服务虽然没挂，长请求的 P99 延迟却猛往上窜，优先去查抢占和重算计数。一旦发生重算，之前已经算完的前缀又得重跑一遍 prefill，不仅拖慢被抢占的那条请求，还会挤占整批请求的算力。排查路径很直接：固定住请求长度分布，先把最大并发数往下调一档，看抢占次数和 P99 延迟是不是同步掉下来；确认瓶颈在这里之后，再结合剩余显存调大 KV 池预算，或收紧准入上限。</p>
     </section>
 
     <section id="practice">
       <h2>8. 练习：从计算走到排错</h2>
-      <p>下面继续使用同一套记号：\(b\) 是每块 token 数，\(L\) 是层数，\(H_{kv}\) 是 KV 头数，\(d\) 是每头维度；BF16 每元素为 2 字节。每道题都可以先写出单位，再代入数字。</p>
+      <p>下面四道题沿用正文记号（\(b\) 是每块 token 数，\(L\) 是层数，\(H_{kv}\) 是 KV 头数，\(d\) 是每头维度，BF16 每元素 2 字节）。动手算之前先把单位写清楚，最不容易掉量级坑。</p>
       <div class="pa-exercise"><h3>练习 1：8 GiB 的 KV 池能装多少请求？</h3>
-        <p>模型有 24 层、4 个 KV 头，每头 128 维，使用 BF16；每块 16 token。已有一份专门划给 KV 的 8 GiB 池，不共享块。每条请求当前长度都是 1025。求每 token 与每块的字节数、池中完整块数、最多能放多少条请求，以及最后剩多少空间。</p>
-        <details><summary>展开参考解答</summary><p>每 token 为 \(2\times24\times4\times128\times2=49{,}152\) B，即 48 KiB；每块 16 token，所以每块为 768 KiB。</p><p>池能容纳 \(\lfloor8\times2^{20}/768\rfloor=10{,}922\) 个完整块，还余下不足一块的 512 KiB。每条请求需要 \(\lceil1025/16\rceil=65\) 块，因此最多为 \(\lfloor10922/65\rfloor=168\) 条，剩 2 个完整块；加上不足一块的 512 KiB，共剩 2 MiB。</p><p>这 168 条请求各自还有 15 个尾部空槽。它们已经属于请求占用的块，不能与池中“剩 2 块”混为一谈。请求继续增长时，这个当前长度下的并发还需要重新做增长预算。</p></details>
+        <p>模型有 24 层、4 个 KV 头，每头 128 维，使用 BF16，每块 16 token。已有一份专门划给 KV 的 8 GiB 池，不共享块。每条请求当前长度都是 1025。求每 token 与每块的字节数、池中完整块数、最多能放多少条请求，以及最后剩多少空间。</p>
+        <details><summary>展开参考解答</summary><p>每 token 占 \(2\times24\times4\times128\times2=49{,}152\) B，即 48 KiB；每块 16 token，所以每块是 768 KiB。</p><p>8 GiB 池能切出 \(\lfloor8\times2^{20}/768\rfloor=10{,}922\) 个完整块，零头还剩不足一块的 512 KiB。每条请求要占 \(\lceil1025/16\rceil=65\) 块，因此最多装 \(\lfloor10922/65\rfloor=168\) 条，池里剩 2 个完整块；加上 512 KiB 零头，总共剩 2 MiB。</p><p>注意这 168 条请求各自还留着 15 个尾部空槽，但它们已经归请求自己占用，不能和池里剩下的 2 块混为一谈。只要请求继续生成、跨过下一道块边界，就得再向空闲池领新块。</p></details>
       </div>
       <div class="pa-exercise"><h3>练习 2：共享尾块之后，谁该归还哪一块？</h3>
         <p>每块 4 token。A、B 共享一个已有 3 token 的块 P2，引用为 2，当前空闲块数为 5。A 追加一个 token，随后 A 完成，最后 B 完成。不保留 prefix cache。逐步写出引用与空闲块数。</p>
-        <details><summary>展开参考解答</summary><p>A 不能直接写共享尾块，先申请 P3 并复制三个有效位置：P2 的引用变为 1，P3 的引用为 1，空闲块数变为 4。A 的页表改指 P3，再把新 token 写进它的槽位 3。</p><p>A 完成时只归还自己持有的 P3，空闲数回到 5；P2 仍由 B 持有。B 完成时 P2 的引用从 1 变成 0，空闲数变为 6。</p><p>最后比最初多一块，是因为最初 P2 仍被请求占用。若 A 完成时直接释放共享的 P2，就会破坏 B 的后续读取。</p></details>
+        <details><summary>展开参考解答</summary><p>A 不能直接往共享尾块里写，先申请 P3 并把 3 个有效位置拷过去：此时 P2 的引用降为 1，P3 的引用为 1，空闲块数降到 4。A 的页表改指 P3，再把新 token 写进 P3 的槽位 3。</p><p>A 结束时只归还自己持有的 P3，空闲数回到 5，P2 仍由 B 拿着。等 B 也结束，P2 的引用从 1 降到 0 被回收，空闲数变为 6。</p><p>最后比一开始多出 1 块，是因为初始状态 P2 还被请求占着。要是 A 结束时错把共享的 P2 释放掉，B 后面读到的就是脏数据。</p></details>
       </div>
       <div class="pa-exercise"><h3>练习 3：页表没错，attention 为什么还是错？</h3>
         <p>长度为 6，每块 4 token，页表为 <code>[5,1]</code>。一个 kernel 把第二块的 4 个槽位全部送进 softmax；另一个 kernel 正确屏蔽空槽，但把每块独立 softmax 的输出等权平均。两个错误分别怎样修？</p>
-        <details><summary>展开参考解答</summary><p>第一个错误与地址无关：第二块只有逻辑位置 4、5 有效。逻辑位置大于等于 6 的分数必须屏蔽为 −∞，不能依靠空槽碰巧为零。若整块没有有效元素，跳过它或显式处理空状态。</p><p>第二个错误与归一化有关：不同块的指数和不同，局部输出不能等权平均。用全局 softmax，或按正文的最大值、指数和、加权和三个状态合并。</p><p>验证时先固定逻辑 K/V，随机打乱物理块编号，再与连续布局参考比较。覆盖长度 1、b−1、b、b+1；长度 0 则验证 API 的拒绝或空结果约定。</p></details>
+        <details><summary>展开参考解答</summary><p>第一个错在空槽 mask，和地址无关：第二块只有逻辑位置 4、5 有效，逻辑位置 \(\ge 6\) 的分数必须直接置为 \(-\infty\)，不能指望空槽碰巧是 0。如果整块都没有有效位置，直接跳过或显式处理空状态。</p><p>第二个错在归一化：两块的指数和不同，局部输出不能等权平均。改用全局 softmax，或按第 3 节的最大值、指数和、加权和三个状态在线合并。</p><p>验证时固定住逻辑 K/V，随机打乱物理块编号，再拿结果和连续布局的参考实现逐元素对拍，长度至少覆盖 1、\(b-1\)、\(b\)、\(b+1\)。</p></details>
       </div>
       <div class="pa-exercise"><h3>练习 4：手算一次在线合并</h3>
-        <p>块 A 的分数为 [0, ln 2]，value 为 [2,4]；块 B 的分数为 [ln 3, ln 4]，value 为 [6,8]。分别求两个局部状态，再合并。为什么第一块的分子和分母都要乘 1/2？</p>
-        <details><summary>展开参考解答</summary><p>A 以 ln 2 为最大值，缩放后的指数为 [1/2,1]，所以状态是 \((\ln2,1.5,5)\)。B 以 ln 4 为最大值，指数为 [3/4,1]，状态是 \((\ln4,1.75,12.5)\)。</p><p>共同最大值是 ln 4。A 的尺度要乘 \(e^{\ln2-\ln4}=1/2\)，得到指数和 0.75、加权和 2.5。合并后分母为 2.5，分子为 15，输出为 6。</p><p>只缩放分子会改变 A 的局部平均值；只缩放分母也会改变输出。两者一起缩放，才能只改变表示方式，同时保留原来的概率关系。</p></details>
+        <p>块 A 的分数为 \([0, \ln 2]\)，value 为 \([2, 4]\)；块 B 的分数为 \([\ln 3, \ln 4]\)，value 为 \([6, 8]\)。分别求两个局部状态，再合并。为什么第一块的分子和分母都要乘 \(1/2\)？</p>
+        <details><summary>展开参考解答</summary><p>块 A 以 \(\ln 2\) 为最大值，缩放后的指数为 \([1/2, 1]\)，状态是 \((\ln2, 1.5, 5)\)。块 B 以 \(\ln 4\) 为最大值，指数为 \([3/4, 1]\)，状态是 \((\ln4, 1.75, 12.5)\)。</p><p>共同最大值是 \(\ln 4\)。把块 A 换到同一基准要乘 \(e^{\ln2-\ln4}=1/2\)，得到指数和 0.75、加权和 2.5。与块 B 相加后分母为 2.5、分子为 15，输出正好是 6。</p><p>分子分母同乘 \(1/2\) 只是把块 A 的统计量从“以 \(\ln 2\) 为基准”换算到“以 \(\ln 4\) 为基准”，局部比值和全局权重都不受影响；漏乘哪一边都会把输出算歪。</p></details>
       </div>
 
       <h2 id="lab">9. 用一个小实验检查页表与生命周期</h2>
       <p><a class="pa-download" href="/posts/paged-attention/lab.py" download>下载 lab.py</a></p>
-      <p>实验只需要 Python 3，不依赖 GPU。它把每个 token 的 KV 简化为一个可检查的编号，重点验证分页后的逻辑读取、分叉隔离、引用计数、释放和 COW 失败时的状态完整性。编号模型不执行真正的 attention；正文的 softmax 算例用于单独检查归一化。</p>
+      <p>这个脚本只要 Python 3 就能跑，不依赖 GPU。它用可核对的编号代替真实 KV 向量，专门检验分页寻址、分叉隔离、引用计数、回收以及 COW 遇到 OOM 时的事务完整性（数值归一化部分可以直接拿第 3 节的算例对拍）。</p>
       <pre><code>python3 lab.py
 python3 lab.py --block-size 16 --lengths 17,32,63</code></pre>
       <p>默认块大小为 4，第一条命令应输出：</p>
       <pre><code>block_size=4 blocks=29 slots=116
 useful=112 tail_waste=4
 PASS: dense oracle, COW isolation, refcounts, release, transactional OOM, address=110 B</code></pre>
-      <p>第二条命令会把块数改为 8、槽位改为 128、尾部浪费改为 16。先预测这些变化，再运行。接着修改 <code>self_test()</code> 的分叉位置：让尾块分别处于未满和恰好填满状态，检查什么时候必须复制，什么时候只需追加新块。最后故意去掉 COW，看最早失败的检查是否确实指出两个分支相互影响。</p>
-      <p>把这份管理逻辑接入 <a href="/posts/mini-inference-engine/">最小推理引擎</a> 后，就可以继续验证真实 logits：更换物理布局或页大小，输出应在数值容差内保持一致；调整请求到达与完成顺序，页池仍应正确回收。这时，地址、数学和调度三个层面的检查才真正连起来。</p>
+      <p>第二条命令把块大小换成了 16，块数会变成 8、总槽位 128、尾部浪费 16——可以先心算一遍再跑着核对。跑通之后，试着改改 <code>self_test()</code> 里的分叉位置，对比尾块“未满”和“刚好填满”两种情况，看什么时候必须复制、什么时候直接挂新块；最后不妨故意去掉 COW，验证单测能不能第一时间抓出两条分支互相写串。</p>
+      <p>把这套块管理接进 <a href="/posts/mini-inference-engine/">最小推理引擎</a> 之后，就可以拿真实模型的 logits 做端到端验证：随便更换物理块布局或页大小，输出都在数值容差内保持一致；打乱请求的到达与完成顺序，页池最后照样一分不差地收干净。</p>
 
       <h2 id="references">参考与延伸阅读</h2>
       <ul>
@@ -493,7 +492,7 @@ PASS: dense oracle, COW isolation, refcounts, release, transactional OOM, addres
   [address,merge,cow].forEach(el => observer.observe(el));
 })();
 </script>
-<script src="/assets/post-links.js?v=4bc4201f8026"></script>
+<script src="/assets/post-links.js?v=31e98915d9fb"></script>
 <script src="/assets/posts.js?v=187e642e65a0"></script>
 <script src="/assets/series.js?v=5467d14ac48a"></script>
 <script src="/assets/curriculum.js?v=7c93701c5259"></script>

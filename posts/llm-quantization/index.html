@@ -52,53 +52,57 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>LLM 量化：字节、误差与计算</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>100 亿个 BF16 参数占约 20 GB。若每个参数能用 4 bit 保存，整数码本身只需 5 GB。这个变化会影响模型能否装进显存，也会影响 decode 每步搬运权重的时间。量化真正要解决的是：用更少的字节保存有用信息，并让实际 kernel 高效地消费这种表示。</p>
-<p>一套量化方案包含数值格式、分组与 scale、校准目标、计算精度和执行布局。沿着一个线性层 \(y=Wx\) 来推导，能看清每个选择怎样传到最终输出。</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>一个 10B 参数的模型，用 BF16 存权重就要占掉约 20 GB 显存；如果压到 4 bit，光整数码本身只要 5 GB。省下来的不只是显存容量——在 decode 阶段，每生成一个 token 都要把整套权重从显存搬一遍，权重变小四倍，带宽压力也跟着往下掉。</p>
+<p>但把浮点数压成几个 bit 只是第一步，真正决定效果和速度的，是后面一连串互相牵扯的选择：怎么选步长和分组、拿什么目标校准、误差怎么传到输出，以及低位格式在 GPU kernel 里到底划不划算。下面沿着最基本的一个线性层 \(y=Wx\) 往前推，把这笔账从字节一路算到实际执行。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#encoding">实数怎样变成几个 bit</a></li><li><a href="#packing">打包布局与计算精度</a></li><li><a href="#calibration">怎样衡量一次量化是否伤害模型</a></li><li><a href="#gptq">GPTQ 怎样利用还没量化的权重补偿误差</a></li><li><a href="#scaling">AWQ 与 SmoothQuant 怎样移动数值范围</a></li><li><a href="#hardware">低位权重怎样在常见硬件上兑现收益</a></li><li><a href="#serving">显存和吞吐要按整条服务路径计算</a></li><li><a href="#exercises">计算与排错练习</a></li><li><a href="#lab">从打包到层输出误差</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
 <h2 id="encoding">实数怎样变成几个 bit</h2>
-<p>仿射量化把实数 \(x\) 映射到整数码 \(q\)：</p>
-$$q=\operatorname{clip}\left(\operatorname{round}\left(\frac{x}{\htmlData{symbol=scale}{s}}\right)+z,q_{\min},q_{\max}\right),\qquad \hat x=s(q-z).$$
-<p>\(s&gt;0\) 是 scale，\(z\) 是 zero-point，用来让实数 0 对齐某个整数码。对称量化取 \(z=0\)。4 bit 有 16 个编码，具体解释由格式决定：补码整数可表示 −8 到 7，窄范围对称方案常使用 −7 到 7；NF4 则使用适配权重分布的一组非均匀重构值。</p>
-<p>这里 round 取最近整数，恰好处在中点时取偶数。没有裁剪时，最近取整的重构误差最多约为 \(s/2\)。若 \(x\) 超过可表示范围，误差由裁剪距离主导。Scale 过大使小值刻度变粗，过小又会裁剪大值，因此选择范围是在这两类误差之间取舍。</p>
-<figure class="article-figure" id="quantization-demo"><h3>离群值怎样改变整数刻度</h3><p>一组权重固定为 [−0.8,−0.3,0.2,0.7,2.0]，使用 −7…7 的对称整数码。改变 scale，观察小值精度和大值裁剪。</p><label>Scale s <input id="weight-scale" type="range" min="0.05" max="0.5" step="0.01" value="0.29"><output id="weight-scale-value"></output></label><table><thead><tr><th>原权重</th><th>码</th><th>重构</th><th>误差</th></tr></thead><tbody id="weight-rows"></tbody></table><div class="figure-metric" id="weight-error"></div></figure>
-<p>分组量化让每个组独立选择 scale，把范围差异很大的通道分开。若每 128 个权重共用 2 B scale，实际位宽是 \(4+16/128=4.125\) bit/权重。4096×4096 的矩阵，整数码占 8 MiB，scale 占 0.25 MiB，总计 8.25 MiB，原 BF16 权重为 32 MiB。</p>
+<p>最基础的<strong>仿射量化</strong>做两件事——把实数 \(x\) 按步长缩放、取整并截断成整数码 \(q\)，需要计算时再反算回近似值 \(\hat x\)：</p>
+$$q=\operatorname{clip}\left(\operatorname{round}\left(\frac{x}{\htmlData{symbol=scale}{s}}\right)+z,\;q_{\min},\;q_{\max}\right),\qquad \hat x=s(q-z).$$
+<p>式子里 \(s&gt;0\) 是步长（scale），\(z\) 是零点（zero-point），负责让实数 \(0\) 刚好落在一个整数码上；如果权重分布基本关于零对称，直接取 \(z=0\)，就是<strong>对称量化</strong>。4 bit 一共只有 16 个码点，怎么给它们赋实数值取决于格式：标准 4 bit 补码覆盖 \(-8\) 到 \(7\)；窄范围对称 INT4 舍弃 \(-8\)，只用 \(-7\) 到 \(7\)，换取正负区间完全对称；像 NF4 则不再等距分布，而是按正态分布的分位数预先定好 16 个非均匀重构值。</p>
+<p>按最近偶数取整之后，误差其实只有两种来源：只要 \(x\) 落在可表示区间内，舍入误差不会超过半个步长 \(s/2\)；可一旦超出区间边界，多出来的部分就会被硬生生截断，误差瞬间由<strong>裁剪距离</strong>主导。这就带来一个根本的拉锯：把 \(s\) 放大，大值保住了，小值的刻度却变粗；把 \(s\) 缩小，小值精细了，离群值又会被切平。拖动下面的滑块就能直观看到这种取舍。</p>
+<figure class="article-figure" id="quantization-demo"><h3>离群值怎样改变整数刻度</h3><p>假设一组权重是 \([-0.8,-0.3,0.2,0.7,2.0]\)，用 \(-7\dots 7\) 的对称整数码量化。拖动 scale，看小值精度和大值裁剪怎么互相牵制。</p><label>Scale s <input id="weight-scale" type="range" min="0.05" max="0.5" step="0.01" value="0.29"><output id="weight-scale-value"></output></label><table><thead><tr><th>原权重</th><th>码</th><th>重构</th><th>误差</th></tr></thead><tbody id="weight-rows"></tbody></table><div class="figure-metric" id="weight-error"></div></figure>
+<p>上面的例子里，仅仅因为混进一个 \(2.0\)，整组权重的步长就被迫拉大到约 \(0.29\)，拖累了其余几个小值的精度。工程上最直接的解法是<strong>分组量化</strong>：不再让整个矩阵甚至整行共用一个 \(s\)，而是每 \(g\) 个相邻权重切成一个小组，各自算自己的 scale，把数值范围悬殊的权重隔离开。代价只是多存一点元数据——比如每 128 个 INT4 权重共享一个 2 B（16 bit）的 scale，平均摊到每个权重上是 \(4+16/128=4.125\) bit。拿一个 \(4096\times 4096\) 的权重矩阵算账：整数码占 \(8\text{ MiB}\)，scale 占 \(0.25\text{ MiB}\)，加起来 \(8.25\text{ MiB}\)，相比原本 \(32\text{ MiB}\) 的 BF16 权重，省下将近四分之三的空间。</p>
 <h2 id="packing">打包布局与计算精度</h2>
-<p>两个 INT4 可以装进一个字节。若低四位保存第一个值、高四位保存第二个值，补码 −7 的编码是 0x9，7 的编码是 0x7，组合得到 0x79。解包时要恢复符号，再乘以对应 scale。检查打包应包含负数、边界码和奇数尾部，避免只在正数样例中验证。</p>
-<p>真正的整数点积还要处理 zero-point。两个向量都使用仿射量化时：</p>
-$$x^\top w\approx s_xs_w\left[\sum_i q_{x,i}q_{w,i}-z_w\sum_i q_{x,i}-z_x\sum_i q_{w,i}+n z_xz_w\right].$$
-<p>这里 \(n\) 是点积长度。后面三项把整数零点的偏移扣除。实际 W4A16 路径通常读取低位权重和高精度激活，在 tile 内反量化，再用硬件支持的乘法与较高精度累加。累加精度需要考虑长点积的动态范围；输入存储精度和累加精度分别配置。</p>
+<p>主流硬件没有原生的 4 bit 寻址，所以两个 INT4 必须拼进同一个字节里存储。如果约定低 4 位放第一个数、高 4 位放第二个数，那么 4 bit 补码下 \(-7\) 对应 <code>0x9</code>（二进制 <code>1001</code>）、\(7\) 对应 <code>0x7</code>，打包出来就是 <code>0x79</code>。解包时先拆出半字节、把符号位正确扩展回有符号整数，再乘上对应的 scale。实际写打包和解包逻辑时，最容易翻车的是负数符号扩展、边界码（如 \(-8\) 和 \(7\)）以及元素数为奇数时的尾部处理，单元测试千万别只拿几个正数走过场。</p>
+<p>存下来之后还要算点积。如果权重和激活都采用带零点的仿射量化，把 \(\hat x_i = s_x(q_{x,i}-z_x)\) 和 \(\hat w_i = s_w(q_{w,i}-z_w)\) 直接代进 \(\sum_{i=1}^n \hat x_i \hat w_i\) 展开，会多出三项零点修正：</p>
+$$x^\top w \approx s_x s_w\left[\sum_{i=1}^n q_{x,i}q_{w,i} - z_w\sum_{i=1}^n q_{x,i} - z_x\sum_{i=1}^n q_{w,i} + n z_x z_w\right].$$
+<p>其中 \(n\) 是点积长度。真正做整数乘加（如 W8A8）时，kernel 必须把后面三项偏移扣干净，否则结果会系统性漂移——这也是不少方案宁愿牺牲一点动态范围、也要用对称量化（\(z=0\)）把公式砍回第一项的原因。而在大模型推理更常见的 <strong>W4A16</strong> 路径里，根本不做纯整数矩阵乘：kernel 从显存读入低位权重和 FP16/BF16 激活，在计算 tile 内现场反量化成高精度浮点，再交给 Tensor Core 乘加。这里<strong>存储精度</strong>和<strong>累加精度</strong>是分开配置的：权重按 4 bit 存、在 16 bit 下算乘法，但几千维长点积的累加器通常仍留在 FP32，避免小数值反复相加时被截断或溢出。</p>
 <h2 id="calibration">怎样衡量一次量化是否伤害模型</h2>
-<p>逐元素权重误差只描述 \(\Delta W\)。线性层真正传出的误差是 \(\Delta y=\Delta W x\)，因此相同权重误差在不同输入上可能产生完全不同的影响。若一个输入通道的幅度是另一个的 10 倍，同样的该通道权重误差会使输出误差扩大 10 倍，平方损失扩大 100 倍。</p>
-<p>把一组校准输入组成矩阵 \(X\in\mathbb R^{d_{in}\times n}\)，可优化层输出重构目标 \(\|WX-\hat WX\|_F^2\)。对权重的一行，令误差向量为 \(\delta\)，目标包含 \(\delta^\top H\delta\)，其中 \(H=XX^\top\) 描述输入的幅度和通道相关性。校准数据应覆盖部署的文本类型、序列长度、模板和多模态输入比例。</p>
+<p>只盯着权重本身的误差 \(\Delta W = \hat W - W\) 往往会看走眼，因为线性层真正往下游传递的是<strong>输出误差</strong> \(\Delta y = \Delta W x\)。同样大小的权重扰动，落在不同输入通道上后果天差地别：只要某个输入通道的激活幅度比别的通道大 10 倍，该通道上同样的权重误差就会把输出误差放大 10 倍，对应的平方损失直接放大 100 倍。</p>
+<p>所以主流的训练后量化（PTQ）都不再盲目最小化 \(\|\Delta W\|_F^2\)，而是先跑一小批校准样本，把进入这一层的激活拼成矩阵 \(X\in\mathbb R^{d_{\text{in}}\times n}\)，直接去压低层输出的重构误差 \(\|WX-\hat WX\|_F^2\)。由于各行输出互相独立，拿权重矩阵的任意一行来看，记这一行的误差向量为 \(\delta\in\mathbb R^{d_{\text{in}}}\)，它的平方误差恰好是一个二次型：</p>
+$$\|\delta^\top X\|_2^2 = \delta^\top (XX^\top)\delta = \delta^\top H\delta,\qquad H = XX^\top.$$
+<p>这里的矩阵 \(H\) 一方面在对角线上记录了每个输入通道的能量大小，另一方面在非对角线上记录了通道之间的相关性。也正因为整个优化目标完全由 \(H\) 定调，校准集的分布不能随便凑合——如果线上跑的是长上下文对话模板、代码或多模态输入，却只拿几段短百科文本来算 \(H\)，量化器就会把精度花在错的方向上。</p>
 <h2 id="gptq">GPTQ 怎样利用还没量化的权重补偿误差</h2>
-<p>量化一个坐标后，该坐标的误差已经固定。GPTQ 利用二阶信息调整其余坐标，减小当前固定误差对层输出的影响。考虑两维例子：</p>
-$$H=\begin{bmatrix}1&amp;0.5\\0.5&amp;1\end{bmatrix},\qquad\delta_0=-0.4,\qquad\mathcal L=0.16-0.4\delta_1+\delta_1^2.$$
-<p>直接保留第二个权重给出 \(\delta_1=0\)，损失为 0.16。对 \(\delta_1\) 求导，\(-0.4+2\delta_1=0\)，得到 \(\delta_1=0.2\)，损失降到 0.12。通道相关性使第二个坐标可以抵消一部分第一个坐标的输出误差。</p>
-<figure class="article-figure" id="compensation-demo"><h3>补偿方向由输入相关性决定</h3><label>第二个坐标误差 δ₁ <input id="compensation" type="range" min="-0.4" max="0.6" step="0.02" value="0"><output id="compensation-value"></output></label><div class="figure-bars" id="compensation-bars"></div><div class="figure-metric" id="compensation-result"></div><figcaption>紫色条表示当前二次损失；固定刻度满格为 0.5。最小值在 δ₁=0.2。</figcaption></figure>
-<p>完整算法按列推进，并结合分块、阻尼和近似二阶信息控制校准成本。后续坐标也要落到整数网格上，因此它是逐步协调舍入误差的过程。工程验证可以先固定校准数据，比较逐层输出误差，再检查整模型的任务质量和长文本退化。</p>
+<p>普通的逐元素舍入把每个权重当成孤岛，但在输出误差 \(\delta^\top H\delta\) 里，只要输入通道之间存在相关性（\(H\) 的非对角项不为零），一个权重的舍入误差就可以靠还没量化的其他权重来「找补」。GPTQ 的核心想法正是如此：每量化完一列权重，就把这列已经板上钉钉的误差，按二阶信息分摊成其余未量化权重的微调量。</p>
+<p>拿一个两维的玩具例子就能看透它的机制。假设两个输入通道呈正相关，且第一个权重已经被舍入，留下了 \(\delta_0 = -0.4\) 的误差：</p>
+$$H=\begin{bmatrix}1&amp;0.5\\0.5&amp;1\end{bmatrix},\qquad \delta_0=-0.4,$$
+$$\mathcal L = \delta^\top H\delta = \delta_0^2 + 2(0.5)\delta_0\delta_1 + \delta_1^2 = 0.16 - 0.4\delta_1 + \delta_1^2.$$
+<p>如果对第二个权重撒手不管（\(\delta_1 = 0\)），层输出损失就是 \(0.16\)；但反过来，如果我们故意把第二个权重往正方向挪一点，对 \(\delta_1\) 求导令 \(-0.4 + 2\delta_1 = 0\)，在 \(\delta_1 = 0.2\) 处损失降到了 \(0.12\)。因为两个通道的输入经常同向变化，第二个权重故意「错」一点，恰好能抵消掉第一个权重带来的一部分输出偏差。</p>
+<figure class="article-figure" id="compensation-demo"><h3>补偿方向由输入相关性决定</h3><label>第二个坐标误差 δ₁ <input id="compensation" type="range" min="-0.4" max="0.6" step="0.02" value="0"><output id="compensation-value"></output></label><div class="figure-bars" id="compensation-bars"></div><div class="figure-metric" id="compensation-result"></div><figcaption>紫色条表示当前二次损失，满格刻度固定为 0.5；最优补偿点在 δ₁ = 0.2，损失从 0.16 降到 0.12。</figcaption></figure>
+<p>放到真实的大矩阵上，GPTQ 按列逐块推进：先给 \(H\) 加上小阻尼保证数值稳定，再用 Cholesky 分解算出逆二阶信息，一边把当前块的列量化到整数网格，一边把累积误差延迟更新到右侧还没处理的列上。等到后面那些列也轮到量化时，它们同样要落回离散网格——所以 GPTQ 并不是真的能把误差清零，而是在输入相关性的引导下，让整行的舍入误差尽量互相抵消，而不是朝同一个方向叠加。</p>
 <h2 id="scaling">AWQ 与 SmoothQuant 怎样移动数值范围</h2>
-<p>给输入通道选择对角矩阵 \(D\)，线性层恒等式为 \(Wx=(WD)(D^{-1}x)\)。AWQ 利用激活信息选择通道缩放，使敏感权重在量化时得到更合适的刻度。缩放也会改变同组其他权重的范围，因此需要把候选 scale 放进量化后的层输出误差中比较。</p>
-<p>SmoothQuant 用同一类恒等变换平衡激活与权重的离群范围。若以行向量激活写作 \(Y=XW\)，变换为 \((XD^{-1})(DW)\)。激活难量化的通道被缩小，权重对应通道被放大，从而更适合 W8A8 路径。部署时应核对融合后的缩放位置、通道轴和数据类型，先验证未量化变换的数值等价，再测量化误差。</p>
-<p>PTQ 在训练后选择量化参数与校准策略；QAT 在训练中把量化效应放入前向，让参数适应舍入与裁剪。两者都需要用最终推理格式验证，尤其要保证 scale 的编码方式、分组轴和解包顺序与 kernel 一致。</p>
+<p>除了像 GPTQ 那样逐列修正权重，还有一种更轻巧的思路：在矩阵乘法中间插一对互逆的对角缩放矩阵 \(D\) 和 \(D^{-1}\)。在精确浮点下，这纯粹是一个恒等变换：</p>
+$$y = Wx = (WD)(D^{-1}x).$$
+<p>但一旦加上量化，取整和裁剪是非线性的，恒等变换就不再「等价」——它可以把量化精度重新分配给最需要的地方。<strong>AWQ</strong> 针对的是只量化权重的场景（如 W4A16）：如果把高激活通道对应的权重列乘上一个大于 1 的因子，它在量化时的相对舍入误差就会变小，相当于给「关键权重」单独加了保护；而配对的 \(D^{-1}\) 通常能直接融进上一层的 RMSNorm 或线性层里，推理时几乎零开销。不过，这一招不能无脑放大——把某些通道撑大之后，同一分组里的最大幅值也会被抬高，反而会拖粗同组其他权重的刻度。所以 AWQ 会在小范围内搜索缩放强度，直接拿量化后的层输出误差来挑最优值。</p>
+<p><strong>SmoothQuant</strong> 玩的是同一个恒等式，解决的却是 <strong>W8A8</strong>（权重和激活一起量化）的痛点。大模型激活里常有极少数通道冒出巨大的离群值，让激活极难量化，而权重本身反而平滑得多。按常见的行向量记法写作 \(Y = XW = (XD^{-1})(DW)\)，SmoothQuant 用 \(D^{-1}\) 把激活里那些尖峰通道压平，把多出来的动态范围转移到权重的对应通道里，让两边都落在 8 bit 能稳稳接住的区间。落到工程实现上，别急着一上来就测整网量化精度：先把 \(D^{-1}\) 融进前一层，确认<strong>未量化</strong>前变换后的输出和原模型在浮点下严格一致（核对好通道轴、融合位置和 dtype），再去开量化，能省掉大量排错时间。</p>
+<p>GPTQ、AWQ、SmoothQuant 都属于训练后量化（PTQ），不改训练过程，靠校准数据找更好的缩放和舍入；当目标位宽压得更低、PTQ 顶不住精度损失时，才需要退回训练阶段做<strong>量化感知训练（QAT）</strong>，在前向传播里直接模拟舍入与裁剪，让参数通过梯度自己适应低精度。不过不管前期怎么校准或训练，最终都得按推理 kernel 的真实格式验一遍——离线伪量化跑得再漂亮，只要 scale 的编码方式、分组轴或者解包顺序和推理侧差了一点，上线就会立刻露馅。</p>
 <h2 id="hardware">低位权重怎样在常见硬件上兑现收益</h2>
-<p>小 batch decode 每轮只为少量 token 使用权重，权重读取往往占主导。低位格式减少搬运量，有机会显著降低延迟。Prefill 一次处理许多 token，权重可被更多行复用，计算比例上升；这时反量化指令、布局转换和矩阵乘硬件路径更容易决定性能。</p>
-<p>Kernel 还受形状与分组对齐约束。比如输入维度 3420、分组大小 64，尾部只有 28 个元素。实现需要掩码处理、填充，或选择另一条执行路径。性能测试应覆盖实际模型各层形状，分别记录 decode 的小 M 和 prefill 的大 M；仅测试整齐的 4096×4096 矩阵，无法解释真实模型的所有层。</p>
-<p>一个直接的带宽估计是 \(t_{read}=M_W/\mathcal B\)：\(M_W\) 是本卡权重字节数，\(\mathcal B\) 是有效读取带宽。把它与实测逐层时间比较，再观察反量化、scale 读取和 Tensor Core 利用率。输出精度也要按真实累加方式测试，尤其是大 reduction 维度和离群激活。</p>
-<p>分组越细，scale 读取越多，也越难在同一个矩阵乘 tile 内共享。一组跨越 kernel 的计算分块时，线程可能要读取多份 scale 或额外转换布局；提前把权重重排为目标 kernel 的格式，可以把部分工作放到加载阶段。这个预处理后的表示仍需要计入驻留显存，尤其是在同时支持多个 backend 或保留原始权重的服务中。</p>
-<p>多卡时还要查看通信精度。只量化静态权重会降低每卡读取权重的时间，而张量并行的激活通信可能保持 BF16。随着本地计算变快，通信在 step 时间中的比例会上升。选择更多卡之前，分别画出权重读取、矩阵乘与 collective 的时间，并检查量化格式是否支持当前分片维度与组边界。</p>
+<p>权重体积缩成原来的四分之一，并不自动等于推理快四倍——收益能不能兑现，取决于这一步到底卡在访存还是卡在算力。小 batch 的 <strong>decode</strong> 阶段，每次只算极少数几个 token，却要把整层权重从显存搬进计算单元，耗时几乎由带宽下限 \(t_{\text{read}} = M_W / \mathcal B\) 决定（\(M_W\) 是本卡权重字节数，\(\mathcal B\) 是有效显存读取带宽）。这时把权重压到 4 bit，搬运量直接锐减，延迟下降立竿见影。但到了 <strong>prefill</strong> 阶段，一次塞进来几千个 token，读进来的权重会被大批量行反复复用，算力占比拉高；此时如果低位格式带来额外的解包、反量化指令和布局转换，反而可能拖慢 Tensor Core 的喂料节奏，出现「decode 变快、prefill 反而更慢」的现象。拿实测逐层耗时去和 \(t_{\text{read}}\) 对照，就能很快看清时间究竟是花在了搬数据，还是花在了反量化和计算路径上。</p>
+<p>再往 kernel 内部看，<strong>分组大小和矩阵形状对齐</strong>是两个最容易暗藏开销的地方。分组越细，元数据占比越高，越难在同一个矩阵乘 tile 里共享一份 scale；一旦量化组跨越了计算分块边界，线程就得多读几份 scale 或额外倒腾寄存器。同样，真实模型的维度往往并不整齐——比如内维度是 \(3420\)、分组大小是 \(64\)，末尾就会剩下 \(28\) 个元素，kernel 不得不做掩码、补零，甚至回退到另一条慢路径。为了省掉运行时的重排开销，框架常在加载阶段把权重提前重排（repack）成目标 kernel 顺手的布局，但要记得把这份预处理后的张量算进常驻显存。也正因此，做性能压测不能只跑漂亮的 \(4096\times 4096\) 矩阵，必须覆盖模型真实的各层形状，并把 decode 的小 \(M\) 和 prefill 的大 \(M\) 分开量。</p>
+<p>切到多卡推理时，还得把<strong>通信账</strong>补上。只量化静态权重缩短的是每张卡本地读权重的时间，张量并行（TP）里跨卡传递的激活通信通常仍走 BF16。本地计算一变快，collective 通信在单步耗时里的占比自然就会抬头。在决定继续加卡并行之前，先把权重读取、矩阵乘和通信三块耗时拆开看清楚，顺便确认当前的量化分组格式能不能沿分片维度整整齐齐切开，别把一个量化组从中间劈成两半。</p>
 <h2 id="serving">显存和吞吐要按整条服务路径计算</h2>
-<p>量化权重之后，KV cache、临时 workspace、通信缓冲和运行时仍各有预算。一个 8.25 MiB 的量化矩阵加载后若同时保留原 BF16 参数，实际驻留就要把两份相加。先记录稳态驻留，再测最长 prefill 的峰值，最后增加并发观察 KV 增长。</p>
-<p>质量排查从固定输入的层输出开始：比较最大误差、相对 RMS 误差和异常值位置。若误差集中在少数通道，检查 scale 与分组轴；若所有值都整体放大，检查 scale 的编码和应用次数；若只有长输入退化，检查校准长度与激活分布。性能排查则沿 batch、上下文长度和输入形状扫描，保留 backend、kernel 名称、模型 revision 与数值格式，形成能解释差异的记录。</p>
-<p>例如 70 亿参数、每 128 个权重共享 2 B scale 的理想 INT4 表示，权重约为 \(7\times10^9\times0.515625=3.609375\) GB，约 3.36 GiB。若缓存配置是 32 层、8 个 KV 头、每头 128 维、BF16，8 条长度 8192 的请求另需 8 GiB KV。权重与缓存合计约 11.36 GiB，随后还要加入运行中的临时内存。这个例子说明并发增大后，缓存可能成为更主要的容量因素。</p>
-<p>一个有用的验收记录应至少保留两类样本：模型质量样本和系统负载样本。前者覆盖部署任务与容易出现离群激活的输入，后者覆盖短请求、长 prefill 和稳定 decode。把质量损失、首 token 延迟、每 token 延迟、吞吐和峰值内存放在同一张表里，才能比较不同量化策略提供的实际取舍。</p>
-<p data-topic-bridge="algorithm-expansion">压缩权重还有一个选择：删除部分连接，并重新分配剩余权重来补偿层输出误差。<a href="/posts/weight-pruning/">权重剪枝</a>与这里的 GPTQ 共享输入相关性这一线索；<a href="/posts/activation-sparsity/">激活稀疏</a>则根据当前 token 选择参与计算的神经元。两者都需要把掩码对应到实际 kernel 和访存量。</p>
+<p>把权重压小只是砍掉了显存账本里的一项，线上推理还得给 KV cache、临时 workspace、通信缓冲和框架运行时留出预算——甚至在加载阶段，如果转换完的量化权重和原始 BF16 副本一时没释放干净，常驻显存还得把两份加起来算。算一笔具体的账就很清楚：一个 70 亿参数模型用每 128 权重共享 2 B scale 的 INT4 存下来，等效 \(0.515625\) B/参数，权重总计约 \(7\times 10^9\times 0.515625 = 3.609375\text{ GB}\)（约 \(3.36\text{ GiB}\)）；可如果按 32 层、8 个 KV 头、每头 128 维、BF16 缓存算，每条 8192 长度的请求本身就要吃掉 \(1\text{ GiB}\) KV cache，8 条并发就是 \(8\text{ GiB}\)。权重加 KV 已经冲到 \(11.36\text{ GiB}\)，还没算最长 prefill 时的激活峰值和运行缓冲——并发一上来，真正卡住容量的往往不再是权重，而是 KV cache。</p>
+<p>一旦量化模型上线后精度掉得比预期狠，排查最快的方法是锁死一条固定输入，逐层对比量化前后的输出误差（最大绝对误差、相对 RMS 误差以及出错位置）。三种常见病灶对应着完全不同的 bug：</p>
+<ul><li>误差只集中在少数几个通道：优先查 scale 的计算和分组轴有没有写反；</li><li>整张输出张量按固定比例整体放大或缩小：查 scale 的编码格式，或者是不是被反量化代码多乘、漏乘了一次；</li><li>短输入一切正常，一到长上下文就崩：多半是校准序列太短，没覆盖到长文本里冒出来的激活分布。</li></ul>
+<p>排查性能回退时也是同理：不要只盯一个平均吞吐，而是按短请求、长 prefill 和稳态 decode 分开扫一遍 batch 和上下文长度，同时把首 token 延迟（TTFT）、每 token 延迟（TPOT）、峰值显存，以及实际命中的 backend 和 kernel 名称记在一起，很多「量化反而变慢」的悬案一眼就能对出根因。</p>
+<p data-topic-bridge="algorithm-expansion">顺着压缩权重这条线往下走，除了把每个数压成更少比特，另一条路是干脆删掉一部分连接，再调整剩下的权重去补层输出误差——<a href="/posts/weight-pruning/">权重剪枝</a>和这里的 GPTQ 靠的正是同一套输入相关性二阶信息；而<a href="/posts/activation-sparsity/">激活稀疏</a>则更进一步，按当前 token 动态挑出参与计算的神经元。不管走哪条路，最终都要回答同一个硬件问题：省下来的零或掩码，能不能真正换算成更少的访存和更快的 kernel。</p>
 <h2 id="exercises">计算与排错练习</h2>
-<div class="article-exercise"><h3>1. 整数码与字节</h3><p>Scale=0.125，窄范围对称 INT4，输入 [−0.875,0.875]。求整数码、重构和按低位优先打包的字节。</p><details><summary>展开解答</summary><p>整数码为 [−7,7]，重构与原值一致。−7 的补码为 9，第二个 7 放在高四位，字节是 0x79。</p></details></div>
-<div class="article-exercise"><h3>2. 元数据占多少</h3><p>4096×4096 权重，每 128 个权重共用 2 B scale，使用 INT4。总量与 BF16 压缩比是多少？</p><details><summary>展开解答</summary><p>整数码 8 MiB，scale 0.25 MiB，总计 8.25 MiB。32/8.25≈3.879 倍，等效 4.125 bit/权重。</p></details></div>
-<div class="article-exercise"><h3>3. 相关性反号之后</h3><p>H 的两个非对角元素从 0.5 变成 −0.5，仍固定 δ₀=−0.4。最优 δ₁ 是多少？</p><details><summary>展开解答</summary><p>目标变为 0.16+0.4δ₁+δ₁²，导数为 0.4+2δ₁，最优 δ₁=−0.2，损失仍为 0.12。补偿方向随相关性的符号变化。</p></details></div>
-<div class="article-exercise"><h3>4. Prefill 更慢的量化模型</h3><p>权重文件减少 3.8 倍，decode 变快，prefill 反而慢。设计三个测量来定位原因。</p><details><summary>展开解答</summary><p>先固定实际 M/N/K 形状，对比 BF16 与量化 kernel 稳态时间；再拆出解包、反量化与布局转换；最后沿 M 增大检查 Tensor Core 利用率和是否切换执行路径。小 M 的带宽收益与大 M 的计算效率需要分别评估。</p></details></div>
+<div class="article-exercise"><h3>1. 整数码与字节</h3><p>取 \(s=0.125\)、窄范围对称 INT4，对输入 \([-0.875,\,0.875]\) 做量化。整数码、重构值，以及按低 4 位放第一个元素打包出的字节分别是什么？</p><details><summary>展开解答</summary><p>除以 \(0.125\) 得整数码 \([-7,\,7]\)，反量化后的重构值恰好等于原值。4 bit 补码下 \(-7\) 是 <code>0x9</code>（放低 4 位），\(7\) 是 <code>0x7</code>（放高 4 位），拼成一字节就是 <code>0x79</code>。</p></details></div>
+<div class="article-exercise"><h3>2. 元数据占多少</h3><p>一个 \(4096\times 4096\) 的 INT4 权重矩阵，每 128 个权重共用一个 2 B scale。总大小是多少？相对 BF16 压缩了几倍？</p><details><summary>展开解答</summary><p>整数码占 \(8\text{ MiB}\)，scale 占 \(0.25\text{ MiB}\)，合计 \(8.25\text{ MiB}\)。对比原本 \(32\text{ MiB}\) 的 BF16 权重，压缩比为 \(32 / 8.25 \approx 3.879\) 倍，等效位宽 \(4.125\text{ bit}\)/权重。</p></details></div>
+<div class="article-exercise"><h3>3. 相关性反号之后</h3><p>把前面 GPTQ 例子里 \(H\) 的两个非对角元素从 \(0.5\) 改成 \(-0.5\)，仍固定 \(\delta_0=-0.4\)，最优的 \(\delta_1\) 是多少？</p><details><summary>展开解答</summary><p>二次损失变成 \(\mathcal L = 0.16 + 0.4\delta_1 + \delta_1^2\)，对 \(\delta_1\) 求导令 \(0.4 + 2\delta_1 = 0\)，得最优 \(\delta_1 = -0.2\)，最小损失同样是 \(0.12\)。通道相关性翻号后，补偿方向也跟着翻转。</p></details></div>
+<div class="article-exercise"><h3>4. Prefill 更慢的量化模型</h3><p>权重体积缩了 3.8 倍，decode 确实变快了，但 prefill 反而比 BF16 更慢。设计三个测量步骤来定位瓶颈。</p><details><summary>展开解答</summary><p>第一，锁死模型真实的 \(M,N,K\) 形状，在相同稳态条件下单测 BF16 与量化 GEMM kernel 的耗时，先排除框架调度或 KV 写入的干扰；第二，在 profiler 里拆开看解包、反量化、scale 读取和布局转换占了多少时间；第三，沿 \(M\) 从小到大做扫描，观察 Tensor Core 利用率以及在大 \(M\) 时有没有切到另一条或回退的执行路径——通常问题就出在大 \(M\) 下反量化开销压过了省下来的带宽。</p></details></div>
 <h2 id="lab">从打包到层输出误差</h2>
-<p><a href="/posts/llm-quantization/lab.py" download>下载 Python 实验</a>并运行 <code>python3 lab.py --group-size 128</code>。它使用标准库检查补码打包、舍入误差、等效位宽、二阶补偿与通道缩放恒等式，输出的补偿损失从 0.1600 降到 0.1200。把分组大小改为 32、256，计算元数据变化；再修改二次目标的相关项，先手算最优补偿方向，再用网格枚举检查。</p>
+<p><a href="/posts/llm-quantization/lab.py" download>下载配套脚本</a>，用纯标准库跑一遍 <code>python3 lab.py --group-size 128</code>，可以把文章里的几条主线全验一遍：4 bit 补码打包解包、舍入误差上界、分组后的等效位宽、两维二阶补偿（损失从 <code>0.1600</code> 降到 <code>0.1200</code>）以及通道缩放的浮点恒等性。跑通后不妨改两处试试：把 <code>--group-size</code> 换成 32 和 256 看元数据占比怎么变，再改掉脚本里 <code>h</code> 的非对角相关项，先手算出最优补偿方向，再让脚本里的网格枚举帮你验算。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2210.17323">GPTQ</a>；<a href="https://arxiv.org/abs/2306.00978">AWQ</a>；<a href="https://arxiv.org/abs/2211.10438">SmoothQuant</a>。</li><li><a href="https://huggingface.co/docs/transformers/quantization/bitsandbytes">Transformers bitsandbytes 量化指南</a>：计算 dtype、低位格式与实际加载。</li><li><a href="https://github.com/bitsandbytes-foundation/bitsandbytes/issues/2027">bitsandbytes #2027</a>：真实矩阵内维度与 blocksize 不对齐时的执行路径。</li><li><a href="/posts/kv-cache-compression/">KV cache 压缩</a>：服务时另一份随历史增长的显存账本。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
@@ -113,5 +117,5 @@ $$H=\begin{bmatrix}1&amp;0.5\\0.5&amp;1\end{bmatrix},\qquad\delta_0=-0.4,\qquad\
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

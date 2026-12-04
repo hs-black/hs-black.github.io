@@ -19,53 +19,54 @@
 @media(prefers-reduced-motion:reduce){.engine-fill{transition:none}}
 </style></head><body><header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>投机解码</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="systems"></nav><article class="prose">
-<p>普通自回归解码每次前向只确定一个新 token。若 GPU 正在用大量时间读取模型权重，能否让这次读取顺便验证几个未来位置？投机解码让一个较便宜的 draft 先提出候选，再由目标模型 target 并行检查。检查通过的连续前缀一次提交，第一次失败的位置由 target 纠正。</p>
-<p>这项优化有两份账：概率账决定结果是否仍遵循 target 分布，时间账决定每次验证多得到的输出是否抵得上草拟成本。两份账都要成立，才值得把它接进服务引擎。</p>
+<p>普通的自回归解码，每跑一次前向只吐出一个新 token。在低并发时，GPU 大部分时间其实花在把权重从显存搬进计算单元上，算力根本没吃满——既然权重已经读进来了，能不能顺手多算几个位置？<strong>投机解码（speculative decoding）</strong>干的就是这件事：先让一个小得多的草稿模型（draft）连猜几个候选 token，再交给目标模型（target）一次前向并行验证。从头开始连续猜对的那一段直接采纳，遇到第一个猜错的位置，再由 target 当场纠正。</p>
+<p>要把它真正接进线上服务，得算清两本账：<strong>概率账</strong>保证最终输出分布和单独跑 target 一模一样，不掉质量；<strong>时间账</strong>决定每轮多吐出来的 token，值不值多花出去的草拟和验证开销。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#verification">为什么多个候选可以一起验证</a></li><li><a href="#acceptance">接受规则怎样守住概率质量</a></li><li><a href="#distributions">p 和 q 必须对应实际抽样过程</a></li><li><a href="#speed">接受率怎样换成每轮输出数</a></li><li><a href="#cache">验证完成后，KV 应保留到哪里</a></li><li><a href="#engineering">高接受率却没有变快，怎样查</a></li><li><a href="#exercises">练习：概率、长度与回滚</a></li><li><a href="#lab">验证概率守恒与缓存边界</a></li></ol></nav><h2 id="verification">为什么多个候选可以一起验证</h2>
-<p>假设已经确定的文本是 A、B，draft 提出 C、D、E。target 用因果 mask 处理这段已知候选，就能同时计算“在 AB 后预测 C”“在 ABC 后预测 D”“在 ABCD 后预测 E”的分布。虽然这些前缀中含有猜测，验证时它们已经是确定的输入，因此矩阵计算可以并行。</p>
-<p>提交仍然沿着顺序进行。如果 C 通过、D 失败，E 对应的分布就建立在错误的 D 上，当前轮应停在 D 的位置，输出一个纠正 token。若全部候选通过，最后一行还能给出一个 bonus token。因此一轮产生“连续接受的候选数 + 1”个输出，遇到 EOS 或输出长度上限时再按停止条件截断。</p>
-<p>greedy 解码可以按 target 的 argmax 逐位置比较。随机采样需要更精确的接受规则，因为低概率词也必须以正确频率出现。</p>
+<p>生成之所以慢，是因为每个位置都要等上一个 token 算出来才能继续；但<strong>验证</strong>不一样。假设已经确定的前缀是 A、B，draft 往后猜了 C、D、E。把它们拼在一起送进 target，借着因果 mask，一次前向就能同时算出四组下一词分布：在 AB 后预测 C、在 ABC 后预测 D、在 ABCD 后预测 E，以及在 ABCDE 后预测再下一个词。虽然 C、D、E 都是猜的，但验证这一刻它们已经躺在输入里了，所以整段可以像 prefill 一样并行算完。</p>
+<p>验证可以并行，<strong>提交</strong>还是得按顺序来。从左往右逐个检查：如果 C 过了、D 没过，那么基于 D 算出来的 E 的分布就作废了，这一轮必须停在 D 的位置，由 target 换上一个纠正 token。反过来，如果 C、D、E 全都通过，顺手从最后一行（ABCDE 之后）再采一个 bonus token 即可。也就是说，只要没碰上 EOS 或最大长度限制，一轮验证固定吐出「连续通过的候选数 + 1」个 token——最差也保底推进 1 个，不会原地空转。</p>
+<p>怎么判定一个候选「过没过」？如果是 greedy 解码，直接拿候选和 target 的 argmax 对一遍就行；但一旦开了随机采样，就不能只看最大概率词了——哪怕是低概率的冷门词，也必须按 target 原来的频率出现，这就需要一套严格保分布的接受规则。</p>
 <h2 id="acceptance">接受规则怎样守住概率质量</h2>
-<p>固定当前前缀，记 target 的实际采样分布为 \(\htmlData{symbol=p}{p}\)，draft 分布为 \(\htmlData{symbol=q}{q}\)。先从 \(q\) 抽取候选 \(x\)，然后以概率</p>
+<p>先看单个位置。固定当前前缀，记 target 的采样分布为 \(\htmlData{symbol=p}{p}\)，draft 的采样分布为 \(\htmlData{symbol=q}{q}\)。草稿先从 \(q\) 里抽一个候选 \(x\)，target 再按下面的概率决定收不收它：</p>
 $$a(x)=\min\left(1,\frac{p(x)}{q(x)}\right)$$
-<p>接受它。词 \(x\) 通过这条路径被输出的概率是 \(q(x)a(x)=\min(p(x),q(x))\)。draft 提供太多概率质量的位置被削减到 target 的要求；draft 提供不足的位置，还需要第二条路径补足。</p>
-<p>总接受概率为 \(\htmlData{symbol=beta}{\beta}=\sum_x\min(p(x),q(x))\)。拒绝发生时，按剩余质量构造分布：</p>
+<p>走完这两步，词 \(x\) 通过「直接接受」输出出来的概率就是 \(q(x)a(x)=\min(p(x),q(x))\)。直觉很简单：如果 draft 对某个词给得太慷慨（\(q(x)>p(x)\)），就按 \(p(x)/q(x)\) 往下砍，刚好削回 \(p(x)\)；如果给得太保守（\(q(x)\le p(x)\)），抽到就照单全收，但光靠这条路还凑不够 \(p(x)\)，差出来的那截得靠拒绝分支补上。</p>
+<p>把所有词的直接接受概率加起来，就得到这一步的总接受概率 \(\htmlData{symbol=beta}{\beta}=\sum_x\min(p(x),q(x))\)。一旦候选被拒绝（概率为 \(1-\beta\)），就从下面的残差分布里重采一个纠正 token：</p>
 $$r(x)=\frac{[p(x)-q(x)]_+}{\sum_y[p(y)-q(y)]_+},\qquad [v]_+=\max(v,0).$$
-<p>分母等于 \(1-\beta\)。于是两条输出路径合起来：</p>
-$$\Pr(\text{输出 }x)=\min(p(x),q(x))+(1-\beta)r(x)=p(x).$$
-<p>若 \(p=q\)，所有候选都会通过，程序直接走接受分支。若某个词的 draft 概率为 0，它不会被 draft 抽到，目标为它保留的质量会通过残差分布产生。实现时应在实际抽到的候选上计算比值，并在拒绝分支才归一化残差。</p>
+<p>注意每个词上都有 \(p(x)-\min(p(x),q(x))=[p(x)-q(x)]_+\)，对所有词求和，分母正好等于 \(1-\beta\)。把「直接接受」和「拒绝后重采」两条路径合起来，词 \(x\) 最终被输出的概率是：</p>
+$$\Pr(\text{输出 }x)=\min(p(x),q(x))+(1-\beta)r(x)=\min(p(x),q(x))+[p(x)-q(x)]_+=p(x).$$
+<p>两个边界情况也很干净：如果 \(p=q\)，每个候选的接受率都是 1，根本走不到拒绝分支；如果某个词在 draft 里概率是 0，它不可能被 draft 抽到，target 给它留的概率会原封不动地经由残差分布补出来。写代码时只要对实际抽到的候选算 \(p(x)/q(x)\)，并且真的发生拒绝时再去归一化残差，既避开了 \(0/0\)，也省下了接受时的额外计算。</p>
 <figure class="engine-figure" id="mass-demo"><h3>接受质量与残差质量怎样合成 target</h3><p>三词表 A、B、C；target=[0.2,0.5,0.3]，draft=[0.5,0.3,0.2]。</p><div class="figure-scroll"><table><thead><tr><th>Token</th><th>Draft q</th><th>直接接受</th><th>拒绝后补入</th><th>合计</th></tr></thead><tbody id="mass-rows"></tbody></table></div><div class="engine-readout" id="mass-result"></div></figure>
-<p>这个例子的直接接受质量是 [0.2,0.3,0.2]，合计 0.7；拒绝质量为 0.3，残差分布为 [0,2/3,1/3]。乘回拒绝概率后补入 [0,0.2,0.1]，最终正好成为 [0.2,0.5,0.3]。随机实验应检查输出频率是否收敛到这行 target 概率。</p>
+<p>顺着上面的交互表走一遍：直接接受下来的概率质量是 [0.2, 0.3, 0.2]，加起来正好 0.7。剩下 0.3 的拒绝质量全都是 B 和 C 的缺口（0.2 和 0.1），归一化成残差分布 [0, 2/3, 1/3]，再乘回 0.3 的拒绝概率，刚好补上 [0, 0.2, 0.1]——两行一加，严丝合缝地回到 target 的 [0.2, 0.5, 0.3]。</p>
 <h2 id="distributions">p 和 q 必须对应实际抽样过程</h2>
-<p>temperature、top-k、top-p、重复惩罚和 grammar mask 都会改变分布。接受公式中的 \(q\) 必须与产生这个候选的分布相同；\(p\) 则对应用户要求的 target 采样策略。若候选使用了温度缩放，检验却读取未缩放的 logits，前面的概率守恒式就无法成立。</p>
-<p>两个模型还要对齐 token 身份。普通实现要求相同的词表语义和 tokenizer；token ID 42 必须指向同一个事件。使用不同 tokenizer 时，需要专门的映射与验证算法，把候选转换到 target 空间，并按该算法重新处理接受概率。</p>
-<p>调试时为每个位置保存前缀长度、候选 ID、q(x)、p(x)、随机数和接受结果。先在短词表上精确计算，再比较单请求的经验频率。最后加入不同长度的批处理，才能把采样错误与 batch 索引错误分开定位。</p>
+<p>上面那条守恒等式成立有一个经常被忽略的前提：公式里的 \(p\) 和 \(q\) 不是模型吐出来的原始 softmax，而是<strong>经过全部采样后处理之后的真实分布</strong>。temperature、top-k、top-p、重复惩罚以及结构化输出的 grammar mask 都会改写概率。如果 draft 抽候选时套了温度缩放或 top-p 截断，验证阶段却拿未变换的 logits 去算 \(p(x)/q(x)\)，概率账马上就平不了。</p>
+<p>另一条前提是词表对齐。常规投机解码要求 draft 和 target 共用同一套 tokenizer 和词表，保证两边同一个 token ID 指向的是同一个词。万一两个模型的 tokenizer 不同，就不能直接拿 ID 对着验，必须引入专门的跨词表映射算法，把候选转到 target 的词表空间里，再重新推导对应的接受规则。</p>
+<p>排查分布跑偏时，最省事的办法是把每个位置的前缀长度、候选 ID、\(q(x)\)、\(p(x)\)、随机数和接受结果全打出来，然后分三层测：先在小词表上直接拿公式核对精确概率，再跑单请求看采样频率收不收敛，最后再上变长 batch。不然采样逻辑写错和 batch 索引错位混在一起，很难查。</p>
 <h2 id="speed">接受率怎样换成每轮输出数</h2>
-<p>设草稿长度为 \(\htmlData{symbol=k}{k}\)，每个位置在前面都通过的条件下，以固定概率 \(\htmlData{symbol=alpha}{\alpha}\) 通过。第 \(j\) 个候选真正贡献输出，需要前 \(j\) 个都通过，因此概率为 \(\alpha^j\)。每轮还会输出一个纠正或 bonus token，期望输出数为</p>
-$$\mathbb E[N]=1+\sum_{j=1}^{k}\alpha^j=\frac{1-\alpha^{k+1}}{1-\alpha}.$$
-<p>当 \(\alpha=1\) 时直接得到 \(k+1\)；当 \(\alpha=0\) 时为 1。以 \(\alpha=0.8,k=4\) 为例，期望输出是 \(1+0.8+0.64+0.512+0.4096=3.3616\)。不同位置的条件接受率若为 \(a_1,a_2,\ldots\)，则把 \(\alpha^j\) 换成 \(\prod_{i=1}^j a_i\)。</p>
-<p>记普通解码一次耗时 \(T_1\)，草拟耗时 \(T_d(k)\)，target 验证耗时 \(T_v(k)\)，调度与同步开销 \(T_o(k)\)。每个输出的平均成本和预计加速比为</p>
-$$T_{\mathrm{token}}=\frac{T_d+T_v+T_o}{\mathbb E[N]},\qquad S=\frac{T_1\mathbb E[N]}{T_d+T_v+T_o}.$$
+<p>概率账算平了，接着算时间账。设每轮草稿长度为 \(\htmlData{symbol=k}{k}\)，先用一个简化模型：假设只要前面的候选都通过了，当前位置通过的概率都是 \(\htmlData{symbol=alpha}{\alpha}\)。第 \(j\) 个候选要想真正落袋，前 \(j\) 个位置必须全部过关，概率是 \(\alpha^j\)。把这 \(k\) 个位置的存活概率加起来，再算上每轮保底的 1 个纠正或 bonus token，一轮的期望输出数就是：</p>
+$$\mathbb E[N]=1+\sum_{j=1}^{k}\alpha^j=\frac{1-\alpha^{k+1}}{1-\alpha}\qquad(\alpha\ne 1).$$
+<p>两端很好心算：\(\alpha=1\) 时求和式直接给出 \(k+1\)，\(\alpha=0\) 时退化回保底的 1 个。拿 \(\alpha=0.8,k=4\) 代进去，期望输出是 \(1+0.8+0.64+0.512+0.4096=3.3616\) 个 token。现实里越往后猜往往越不准，如果各位置的条件接受率不同，记作 \(a_1,a_2,\ldots,a_k\)，只要把通项里的 \(\alpha^j\) 换成连乘 \(\prod_{i=1}^j a_i\) 就行。</p>
+<p>光看多吐了几个 token 还不够，还得除以这一轮花掉的总时间。记普通解码吐一个 token 耗时 \(T_1\)，投机一轮里草拟花 \(T_d(k)\)、target 验证花 \(T_v(k)\)、调度与同步花 \(T_o(k)\)，那么折算到单个 token 的平均耗时和加速比分别是：</p>
+$$T_{\mathrm{token}}=\frac{T_d+T_v+T_o}{\mathbb E[N]},\qquad S=\frac{T_1\,\mathbb E[N]}{T_d+T_v+T_o}.$$
 <figure class="engine-figure" id="speed-demo"><h3>较长草稿的收益何时开始变小</h3><div class="engine-controls"><label>条件接受率 <input id="alpha-input" type="range" min="0" max="1" step="0.05" value="0.8"><output id="alpha-value">0.8</output></label><label>草稿长度 <input id="draft-input" type="range" min="1" max="8" value="4"><output id="draft-value">4</output></label></div><div id="survival-bars" class="engine-bars"></div><div class="engine-readout" id="speed-result"></div><figcaption>普通解码 10 ms/token；草拟与调度合计 2 ms，验证耗时 10+0.5k ms。条形表示每个草稿位置贡献输出的概率。</figcaption></figure>
-<p>图中 k=4 时一轮用 14 ms，平均每 token 为约 4.1647 ms，加速约 2.4011 倍。更长草稿继续消耗验证位置，边际收益却按存活概率下降。高并发时 target 已被大量普通请求填满，验证候选还会挤占其他请求的工作，因此需要在目标负载下选择草稿长度。</p>
+<p>拖动滑块能很直观地看到边际递减：在默认参数（\(\alpha=0.8, k=4\)）下，一轮耗时 14 ms，均摊下来约 4.1647 ms/token，相当于 2.4011 倍加速。但草稿继续拉长时，新增位置能活下来的概率按 \(\alpha^j\) 指数往下掉，花出去的草拟和验证时间却实打实在涨。更关键的是，高并发下 target 本身已经被大量请求塞到算力瓶颈，顺便验证候选不再是「免费搭便车」，反而会挤占其他请求的算力——所以草稿长度 \(k\) 没法离线定死，负载一上来就得跟着往下调，甚至干脆关掉投机。</p>
 <h2 id="cache">验证完成后，KV 应保留到哪里</h2>
-<p>使用一个明确约定：原缓存含 P 个已处理位置，另有一个已采样、待消费的 anchor。target 输入为 [anchor,d₁,…,dₖ]，第 0 行 logits 验证 d₁，第 1 行验证 d₂，最后一行用于 bonus。假设连续接受 m 个候选，保留的缓存长度为 \(P+1+m\)：旧缓存、anchor、接受的候选都已经经过前向。</p>
-<p>纠正 token 或 bonus 刚被采样出来，成为下一轮待消费的 anchor。把它加入正式输出后，缓存长度通常比已确定的完整文本少一个位置。下一轮先消费它，才产生它各层的 K/V。</p>
-<p>例如旧缓存为 [A,B]、anchor=C，草稿为 [D,E,F]。target 一次写入 C,D,E,F，验证接受 D、E，拒绝 F，并采样 X。提交后缓存为 [A,B,C,D,E]，正式文本为 [A,B,C,D,E,X]。F 的 KV、draft 的分叉状态以及相应 grammar 状态需要回滚，X 留作下一轮输入。</p>
+<p>写投机解码最容易出 off-by-one 的地方就是 KV cache 裁剪。想不数错，先记住一个不变量：每轮开始前，target 的 KV cache 里存着已经算过的 \(P\) 个旧位置，手里还捏着 1 个刚采出来、还没送进前向的 <strong>anchor</strong> token（普通自回归解码也是如此，新采出来的词要到下一步前向才会生成自己的 K/V）。</p>
+<p>这一轮里，draft 从 anchor 往后猜出 \(k\) 个候选 \(d_1,\dots,d_k\)，我们把 \([\text{anchor}, d_1, \dots, d_k]\) 共 \(k+1\) 个 token 一起喂给 target 做前向。算出来的 \(k+1\) 行 logits 一一对应：第 0 行（anchor 的位置）用来验证 \(d_1\)，第 1 行验证 \(d_2\)，依此类推；最后一行（\(d_k\) 的位置）留着在全对时采 bonus token。假如最终连续接受了 \(m\) 个候选，那么旧缓存的 \(P\) 个位置、anchor 以及这 \(m\) 个通过的候选都已经算过前向了，KV cache 应该正好裁剪并保留到 \(P+1+m\)。</p>
+<p>至于最后多出来的那个纠正 token 或 bonus token，它是在验证结束后才从 logits 里采出来的，还没走过前向，自然没有自己的 K/V。把它拼进正式输出后，缓存长度依然比完整文本少 1，它顺理成章变成下一轮的 anchor，等下一轮前向再补写它的 K/V。</p>
+<p>拿具体符号走一遍最清楚：假设旧缓存里有 <code>[A, B]</code>，当前 anchor 是 <code>C</code>，draft 往后猜了 <code>[D, E, F]</code>。target 一次前向写入 <code>C, D, E, F</code> 四份 K/V；核对结果是 <code>D, E</code> 通过、<code>F</code> 被拒，target 在 <code>F</code> 的位置改采出 <code>X</code>。提交这一轮后，target 的 KV cache 截断到 <code>[A, B, C, D, E]</code>（长度 5），正式输出文本变成 <code>[A, B, C, D, E, X]</code>（长度 6）。被拒掉的 <code>F</code> 的 K/V、draft 沿着错误分支往前跑出来的状态，以及对应的 grammar 状态都要同步回滚，<code>X</code> 则留作下一轮的 anchor。</p>
 <h2 id="engineering">高接受率却没有变快，怎样查</h2>
-<p>先同时测两件事：每轮实际输出数和整轮耗时。接受率只影响前者；draft 前向、target 验证、采样、同步和 host 调度都会影响后者。验证 batch 的 query 行数增加后，矩阵可能获得更好的利用率，也可能跨进另一个 kernel 或图捕获形状桶。用相同请求集比较开启前后的 GPU 时间线，分别标出草拟、验证和提交阶段，才能确定新增耗时出现在哪里。</p>
-<p>再按 prompt 长度、输出类型、并发数拆分结果。平均接受率会掩盖长上下文或某类任务上的低收益。逐位置接受统计也很有用：若第一位就经常拒绝，应检查 draft 与 target 的词表、模板、位置和分布变换；若前几位很好而后面快速衰减，缩短草稿常常可以减少浪费。</p>
-<p>正确性检查应分为概率测试与缓存测试。单位置用固定 p、q 枚举最终质量；多位置固定拒绝位置，检查留下的 KV、下一轮输入和输出序列。再覆盖全部接受、首个拒绝、EOS、最大输出边界和 batch 中部分请求结束。浮点并行路径可能改变近似 logits 的低位，测试应同时保存误差大小与输出概率。</p>
-<p>缓存预算也会变化。target 在验证时暂时为 anchor 和候选写入 K/V，draft 还持有自己的状态；较长候选可能提前跨过物理页边界。调度器应在启动验证前预留整段需要的空间，提交后回收拒绝后缀。测量时记录权重、两套 KV、候选 logits 和临时 workspace 的峰值，避免在固定显存下用更长草稿换来更低的请求并发。</p>
+<p>线上最常见的困惑是：监控里接受率挺漂亮，端到端延迟却没降，甚至反升。顺着加速比公式看，接受率只管分子（每轮多吐几个 token），分母上的每一段——draft 前向、target 验证、采样、CPU-GPU 同步和 host 调度——都能把收益吃干抹净。特别是验证阶段，batch 里的 query 行数变多后，矩阵乘法未必总是更划算：一旦尺寸跨过某个阈值，底层可能切进另一套 kernel，或者没命中 CUDA Graph 捕获好的形状桶，整轮耗时直接跳一截。排查时拿同一批请求抓开启前后的 GPU timeline，把草拟、验证、提交三段框出来一比，时间漏在哪一眼就能看见。</p>
+<p>就算时间线没问题，全局平均接受率也常常会骗人。按 prompt 长度、任务类型和并发数切开看，往往会发现某些长上下文或高熵生成任务在拖后腿。更有用的是拉出<strong>逐位置接受率</strong>：如果第 1 个候选就频繁被拒，大概率不是 draft 能力不行，而是两边词表、chat template、位置编码或采样变换没对齐；反过来，如果前两位很稳、后面断崖下跌，直接缩短草稿长度往往立竿见影。</p>
+<p>还有一笔隐蔽的开销在显存里。验证时 target 要一次性为 anchor 和所有候选临时写入 K/V，草稿模型自己也占一份权重和 KV cache；在 PagedAttention 下，多出来的几个临时槽位甚至可能把请求顶过物理页边界。调度器必须在验证开始前就把整段空间预留出来，提交后再把被拒后缀的槽位收回来。如果显存本来就紧，盲目拉长草稿只会挤掉并发槽位，单请求看着快了，整机吞吐反而往下掉。</p>
+<p>最后，性能调优时别把正确性改坏。测试建议拆成两块：分布层面，固定几组 \(p,q\) 直接核对精确输出质量；状态层面，固定拒绝位置，逐个过一遍全接受、首位置拒绝、命中 EOS、触及最大输出长度，以及 batch 中部分请求提前结束这些边界，确认留下来的 KV 长度和下一轮 anchor 完全对得上。注意 target 并行验证多个 token 和逐个解码走的是不同的浮点累加顺序，logits 末位可能出现极小的数值漂移，写单测对比时要给浮点误差留合理容差，别把正常舍入当成逻辑 bug，也别让宽容差盖住真正的分布错误。</p>
 <h2 id="exercises">练习：概率、长度与回滚</h2>
-<div class="engine-exercise"><h3>1. 计算接受与残差</h3><p>p=[0.2,0.5,0.3]，q=[0.5,0.3,0.2]，分别求每个候选的接受率、总接受率和残差分布。</p><details><summary>参考解答</summary><p>逐候选接受率为 [0.4,1,1]；总接受率为 0.5×0.4+0.3+0.2=0.7；残差质量为 [0,0.2,0.1]，归一化得到 [0,2/3,1/3]。</p></details></div>
-<div class="engine-exercise"><h3>2. 草稿平均能贡献多少？</h3><p>k=3，各位置条件接受率为 [0.9,0.8,0.5]。求期望输出数。</p><details><summary>参考解答</summary><p>累计存活率为 [0.9,0.72,0.36]，所以期望输出为 1+0.9+0.72+0.36=2.98。每个后续位置都需要前面的候选先通过。</p></details></div>
-<div class="engine-exercise"><h3>3. 什么时候值得开启？</h3><p>普通解码 8 ms/token，投机一轮 15 ms、期望输出 2.5。计算加速比；若并发增加使整轮变为 22 ms，会怎样？</p><details><summary>参考解答</summary><p>第一种为 8×2.5/15=1.333 倍；第二种为 20/22≈0.909 倍，每输出成本升到 8.8 ms，应在该负载下调整草稿长度或关闭投机。</p></details></div>
-<div class="engine-exercise"><h3>4. 纠正 token 的 KV 是否已写好？</h3><p>原缓存长度 P=100，待消费 anchor 一枚，草稿长 4，连续接受 2 个后采样纠正 token。求保留的 target KV 长度与新完整文本长度。</p><details><summary>参考解答</summary><p>缓存保留 100+1+2=103 个位置；加上新采样的纠正 token，文本有 104 个位置。下一轮消费纠正 token，才能将缓存推进到 104。</p></details></div>
+<div class="engine-exercise"><h3>1. 计算接受与残差</h3><p>已知 \(p=[0.2, 0.5, 0.3]\)、\(q=[0.5, 0.3, 0.2]\)，分别求每个候选的接受率、总接受率和残差分布。</p><details><summary>参考解答</summary><p>逐候选接受率为 \([0.4, 1, 1]\)；总接受率 \(\beta = 0.5\times 0.4 + 0.3 + 0.2 = 0.7\)；未归一化的残差质量为 \([0, 0.2, 0.1]\)，除以 \(1-\beta=0.3\) 得到 \([0, 2/3, 1/3]\)。</p></details></div>
+<div class="engine-exercise"><h3>2. 草稿平均能贡献多少？</h3><p>设草稿长度 \(k=3\)，三个位置的条件接受率依次为 \([0.9, 0.8, 0.5]\)，求一轮的期望输出数。</p><details><summary>参考解答</summary><p>后面每个位置都依赖前面全部通过，因此累计存活率依次是 \(0.9\)、\(0.9\times 0.8=0.72\)、\(0.72\times 0.5=0.36\)。加上保底的 1 个 token，期望输出为 \(1+0.9+0.72+0.36=2.98\)。</p></details></div>
+<div class="engine-exercise"><h3>3. 什么时候值得开启？</h3><p>普通解码 8 ms/token；投机一轮耗时 15 ms，期望输出 2.5 个 token。加速比是多少？如果并发上来后整轮耗时涨到 22 ms，还划算吗？</p><details><summary>参考解答</summary><p>前者加速比为 \(8\times 2.5 / 15 \approx 1.333\times\)（均摊 6 ms/token）；整轮涨到 22 ms 后，加速比掉到 \(20 / 22 \approx 0.909\times\)，均摊成本升到 8.8 ms/token，反而比不开更慢，这时该缩草稿长度或干脆关闭投机。</p></details></div>
+<div class="engine-exercise"><h3>4. 纠正 token 的 KV 是否已写好？</h3><p>原缓存长度 \(P=100\)，手里有 1 个待消费的 anchor，草稿长度 4，连续接受 2 个后采出一个纠正 token。这一轮结束后，保留下来的 target KV 有多长？完整输出文本有多长？</p><details><summary>参考解答</summary><p>KV cache 保留 \(100+1+2=103\) 个位置；算上新采出的纠正 token，完整文本长度是 104。纠正 token 还没走过前向，要等下一轮把它当 anchor 喂进去，KV 才会推进到 104。</p></details></div>
 <h2 id="lab">验证概率守恒与缓存边界</h2>
-<p><a href="/posts/speculative-decoding/lab.py" download>下载 lab.py</a>，运行：</p><pre><code>python3 lab.py --alpha 0.8 --length 4
+<p><a href="/posts/speculative-decoding/lab.py" download>下载 lab.py</a>，直接跑这三条命令：</p><pre><code>python3 lab.py --alpha 0.8 --length 4
 python3 lab.py --alpha 1 --length 4
-python3 lab.py --alpha 0 --length 4</code></pre><p>脚本先用精确质量等式检查输出分布 [0.2,0.5,0.3]，再做十万次采样。默认期望输出为 3.3616，每轮 14 ms；边界接受率 1、0 分别得到 5、1 个输出。缓存实验检查拒绝后裁剪与下一轮 anchor 的提交。</p><p>把各位置接受率改成不同数值，用“首个拒绝位置枚举”和“累计存活概率求和”两种方法比较期望输出；再将实际 profile 的轮时带入，寻找适合目标负载的草稿长度。<a href="/posts/dspark/">DSpark</a>会进一步用每条请求的置信度分配验证预算。</p>
+python3 lab.py --alpha 0 --length 4</code></pre><p>脚本里把前面三件事都写成了断言：先拿精确公式和 10 万次随机采样分别核对输出分布是不是稳稳落在 [0.2, 0.5, 0.3]；再用默认参数算出 3.3616 的期望输出和 14 ms 的轮时，并验证 \(\alpha=1\)、\(\alpha=0\) 两个边界分别对应 5 个和 1 个输出；最后走一遍拒绝截断和下一轮 anchor 补写 KV 的状态机。</p><p>想再折腾一下，可以把脚本里各位置的条件接受率改成递减序列，对比「按首个拒绝位置枚举」和「按累计存活概率求和」算出来的结果是不是一致；也可以把你线上 profile 出来的真实耗时填进去，看看不同并发下最优的草稿长度落在哪。如果想把草稿长度从全局固定值进一步做成按请求动态分配，可以接着看 <a href="/posts/dspark/">DSpark</a>——它正是按每条请求的置信度来分验证预算的。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2211.17192">Fast Inference from Transformers via Speculative Decoding</a>：接受规则与概率守恒。</li><li><a href="https://arxiv.org/abs/2302.01318">Accelerating Large Language Model Decoding with Speculative Sampling</a>：残差采样与验证。</li><li><a href="https://github.com/vllm-project/vllm/issues/39940">vLLM #39940</a>：Eagle3 在 v0.18 与 v0.19 上接受率相近、投机路径延迟变化的复现记录。</li><li><a href="https://github.com/vllm-project/vllm/blob/main/docs/features/speculative_decoding/acceptance_metrics.md">vLLM acceptance metrics</a>：逐请求统计口径。</li><li><a href="/posts/sampling-structured-decoding/">采样器与结构化解码</a>：分布变换和 grammar 回滚。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main><footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"p": {"label": "p · Target 分布", "description": "当前相同前缀下，经过实际采样变换的目标概率。", "unit": "概率"}, "q": {"label": "q · Draft 分布", "description": "实际生成当前候选时使用的归一化概率。", "unit": "概率"}, "beta": {"label": "β · 单位置总接受概率", "description": "固定当前前缀后，所有词的 min(p,q) 之和。", "unit": "概率"}, "k": {"label": "k · 草稿长度", "description": "本轮送往 target 验证的候选 token 数。", "unit": "token"}, "alpha": {"label": "α · 条件接受率", "description": "简化长度模型中，在此前候选均通过的条件下，本位置通过的概率。", "unit": "概率"}}}</script><script src="/assets/article-steps.js?v=1c7283b439be"></script><script>(()=>{const $=id=>document.getElementById(id);const fmt=(v,n=2)=>Number(v).toFixed(n);const bars=(rows,max=1)=>rows.map(r=>`<div class="engine-bar"><span>${r[0]}</span><div class="engine-track"><div class="engine-fill ${r[2]||''}" style="width:${Math.max(0,Math.min(100,100*r[1]/max))}%"></div></div><span>${fmt(r[1],3)}</span></div>`).join('');
@@ -74,4 +75,4 @@ ArticleSteps.mount('#mass-demo',{steps:massSteps,render(s){let q=[.5,.3,.2],a=[.
 function speedUpdate(){let a=+$('alpha-input').value,k=+$('draft-input').value,values=Array.from({length:k},(_,i)=>a**(i+1)),E=1+values.reduce((x,y)=>x+y,0),cost=12+.5*k;$('alpha-value').value=fmt(a);$('draft-value').value=k;$('survival-bars').innerHTML=bars(values.map((x,i)=>['位置 '+(i+1),x]));$('speed-result').textContent=`每轮期望 ${fmt(E,4)} token；轮时 ${fmt(cost,1)} ms；每输出 ${fmt(cost/E,4)} ms；加速比 ${fmt(10*E/cost,4)}×。`;}
 $('alpha-input').addEventListener('input',speedUpdate);$('draft-input').addEventListener('input',speedUpdate);speedUpdate();
 })();</script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

@@ -19,57 +19,64 @@
 @media(prefers-reduced-motion:reduce){.engine-fill{transition:none}}
 </style></head><body><header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>从零写一个最小推理引擎</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="systems"></nav><article class="prose">
-<p>一个模型的前向函数接收 token，返回 logits。一个推理引擎则需要长期管理很多条生成过程：哪些输入已经计算，哪些输出刚刚采样，哪一页显存属于谁，下一轮推进哪些请求，以及请求结束后怎样释放资源。</p>
-<p>这些状态可以在一个小型 NumPy 模型里完整实现。固定随机初始化的权重与短 token ID 序列，让每次前向都有可重复的数值结果；独立的完整序列实现负责提供参考；分页和调度逐层接入。这样，优化前后出现差异时，可以沿具体的张量与状态定位。</p>
-<nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#model">先写一条完整的模型计算路径</a></li><li><a href="#incremental">把同一前向改成一次追加一个位置</a></li><li><a href="#pages">从逻辑位置找到缓存中的元素</a></li><li><a href="#request">一个请求的三份进度</a></li><li><a href="#scheduler">把请求放进同一个循环</a></li><li><a href="#sampling">让随机流跟着请求走</a></li><li><a href="#validation">建立能够定位问题的正确性证据</a></li><li><a href="#exercises">练习：把实现写成可验证的账本</a></li><li><a href="#lab">运行引擎、故障注入与测量</a></li></ol></nav><h2 id="model">先写一条完整的模型计算路径</h2>
-<p>实验模型有 2 层，隐藏宽度 \(D=32\)，query 头数 \(H_q=4\)，KV 头数 \(H_{kv}=2\)，每头维度 \(d=8\)，FFN 中间宽度 64，词表大小 64。一个 token 的 hidden state 是 32 维向量；投影后的 Q 有 4 个头，K/V 各有 2 个头。</p>
-<p>每层先做 RMSNorm，再计算 Q、K、V，对 Q/K 应用 RoPE，随后执行因果 attention、输出投影和残差。第二个 RMSNorm 后接 SwiGLU 与另一次残差：</p>
-$$\operatorname{MLP}(x)=x+\left[\operatorname{SiLU}(\operatorname{RMS}(x)W_g)\odot(\operatorname{RMS}(x)W_u)\right]W_d.$$
-<p>完整路径 <code>dense(tokens)</code> 一次处理 T 个位置。attention 分数形状为 [Hq,T,T]，query 位置 i 只允许读取 key 位置 j≤i。GQA 将每个 KV 头提供给两个 query 头，在这个小实现中用显式 repeat 展开，便于检查头映射。</p>
-<p>这条 dense 路径独立构造下三角 mask，直接使用连续张量。它与分页实现共享模型权重，但分别执行索引和历史读取。两条路径在这些最容易出错的地方拥有独立实现，比较结果才有诊断价值。</p>
-<h2 id="incremental">把同一前向改成一次追加一个位置</h2>
-<p>增量路径 <code>step_batch(tokens,caches)</code> 每条请求处理一个新输入。请求 r 的当前缓存长度为 \(s_r\)，那么新输入的绝对位置就是 \(s_r\)。这一位置计算出的 K/V 写入当前层的槽位，query 再读取该请求从 0 到 \(s_r\) 的全部有效历史。</p>
-<p>批内请求长短不同，临时 gather 张量可以补齐到最长长度 \(S_{\max}\)。请求 r 的合法范围由 \(j\le s_r\) 决定；其余补齐槽位在 softmax 前设为 \(-\infty\)。即便补齐的 K/V 全为零，这个 mask 仍然必需，因为分数 0 会在 softmax 分母中贡献 \(e^0=1\)。</p>
-<figure class="engine-figure" id="mask-demo"><h3>不同历史长度，分别归一化</h3><div class="engine-controls"><label>A 有效长度 <input id="length-a" type="range" min="1" max="8" value="3"><output id="length-a-value">3</output></label><label>B 有效长度 <input id="length-b" type="range" min="1" max="8" value="6"><output id="length-b-value">6</output></label></div><p>每个合法位置分数为 0，value 为位置编号加 1；补齐 value 为 0。紫色格参与该行的归一化。</p><div class="figure-scroll"><table><thead id="mask-head"></thead><tbody id="mask-rows"></tbody></table></div><div id="mask-result" class="engine-readout"></div></figure>
-<p>图中 A 有三个有效值 [1,2,3]，正确输出为 2。若为了与长度 6 的 B 对齐而补上三个零，却把它们一起归一化，A 的输出就变成 \(6/6=1\)。这个算例解释了为何单请求测试全部通过，混合长度 batch 才暴露错误。</p>
-<p>RoPE 的位置也来自每条请求自己的已计算长度。请求在队列中暂停几个 tick 后继续，其语义位置保持连续；batch 行号、页号和调度时间各自承担不同职责。将这些变量分别命名，可以减少实现中误用同一整数的机会。</p>
-<h2 id="pages">从逻辑位置找到缓存中的元素</h2>
-<p>页大小为 \(\htmlData{symbol=b}{b}\) 时，逻辑位置 j 对应逻辑页 \(\lfloor j/b\rfloor\) 和页内偏移 \(j\bmod b\)。每条请求持有页表，页表将逻辑页映射到物理页。物理池中的每页储存所有层在这几个 token 位置上的 K/V。</p>
-<p>默认缓存使用 float64，每元素 8 字节。设层数 L=2、KV 头数 Hkv=2、每头 d=8，那么每个位置占</p>
-$$m_{\mathrm{token}}=2LH_{kv}d\times8=512\ \mathrm B.$$
-<p>页大小 4 时，每页 2048 B；3 页池为 6144 B。这个字节数描述物理 KV 数组；模型权重、Python 对象和临时 gather 张量各自有独立的存储成本。页面总量可以一次分配好，请求占用的页数再随着长度增长。</p>
-<p>实现的一个关键顺序是“为整个 batch 检查新增页需求，然后统一预留，再执行各层写入”。如果第二条请求分配失败时第一条已经改写缓存，回退就会困难。预留阶段只要不足，就返回失败；提交阶段在整轮成功后统一增加各请求的逻辑长度。</p>
-<h2 id="request">一个请求的三份进度</h2>
-<p>请求对象保存 prompt、已经采样的 generated token、每个输出的 emitted tick、缓存对象与容量承诺 credit。prompt 处理进度由缓存长度推进；读完 prompt 的最后一个位置时，输出 logits 已经可以采样首 token。随后每轮取 generated 的最后一个 token 作为新输入。</p>
-<p>刚采样的 token 已经属于输出文本，进入下一轮前向后才拥有 K/V。因此 prompt 长为 P、最多生成 O 个输出，而且最后一个输出产生后立即结束时，最多缓存</p>
-$$P+O-1$$
-<p>个位置。这个边界直接影响准入额度。若每页 b 个位置，每条请求的保守承诺为 \(\lceil(P+O-1)/b\rceil\) 页；已经占用的物理页可以更少。承诺确保请求继续生成到长度上限时仍有空间，物理页则按实际增长领取。</p>
-<h2 id="scheduler">把请求放进同一个循环</h2>
-<p>调度器维护尚未到达、等待准入和活动请求三个队列。每个 tick 先接收新请求，再按 FIFO 检查容量承诺；然后从活动队列取至多 batch 条请求执行一次 <code>step_batch</code>。未完成请求放回队尾，完成请求释放缓存并归还承诺。</p>
-<p>这个实现将 prompt 也逐 token 推进，prefill 和 decode 共用同一条 batched 路径。一次前向使逻辑 tick 加 1，输出在该轮结束时记录。真实服务可以在保持同样状态不变量的基础上加入 chunked prefill，把一条请求的多个新位置拼进同一轮。</p>
-<figure class="engine-figure" id="engine-demo"><h3>页面与准入额度怎样随请求变化</h3><p>页池 3 页、页大小 4、batch 上限 2；时间单位为逻辑 tick。</p><div class="figure-scroll"><table><thead><tr><th>轮次</th><th>执行请求</th><th>已分配页</th><th>本轮后承诺</th><th>产出请求</th></tr></thead><tbody id="engine-rows"></tbody></table></div><div class="engine-readout" id="engine-state"></div></figure>
-<p>前两条请求执行时，物理上只使用 2 页，却已经承诺了全部 3 页。B 完成后归还 1 页承诺；队头 C 需要 2 页，仍要等待 A 释放额度。这里能看到 FIFO 与保守准入的取舍：容量容易证明，短请求可能受到队头等待影响。</p>
-<p>下一步可以实验不同准入策略：在保证活动请求的增长预算后，允许能放下的短请求先进入；同时记录被跳过请求的等待年龄。这样，吞吐、公平性与容量承诺会成为可比较的设计选择。</p>
+<p>写一个模型的前向函数很简单：喂进一串 token，吐出 logits 就完事了。但推理引擎要操心的远不止算一次矩阵乘法——它得同时管着几十上百条正在生成的请求：每条算到哪一步了、刚采出来的 token 写去哪、哪一页显存归谁、下一轮挑谁进 batch，以及请求跑完怎么把资源干净地收回来。</p>
+<p>想把这套状态流转真正理顺，并不需要上来就写 CUDA kernel。用一个固定随机权重的小型 NumPy Transformer，配上几条短 token ID 序列，就能把 GQA、RoPE、分页 KV cache、连续批处理和逐请求采样全串起来。我们先写一条最朴素的整段前向作为「标准答案」，再把增量解码、分页存储和调度器一层层往上叠——只要结果和标准答案对不上，立刻就能顺着张量定位到出错的那一层。</p>
+<nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#model">先写一条整段前向作为参考</a></li><li><a href="#incremental">把前向改成一次追加一个位置</a></li><li><a href="#pages">分页 KV：从逻辑位置找到物理槽位</a></li><li><a href="#request">一条请求的进度与容量账</a></li><li><a href="#scheduler">调度循环：把请求塞进同一个 batch</a></li><li><a href="#sampling">让随机流跟着请求走</a></li><li><a href="#validation">用数值对照和故障注入兜底</a></li><li><a href="#exercises">练习：手算几笔状态账</a></li><li><a href="#lab">动手跑一遍：对照、注错与扩展</a></li></ol></nav><h2 id="model">先写一条整段前向作为参考</h2>
+<p>麻雀虽小，五脏得全。我们建一个 2 层的小型解码器，隐藏维度 \(D=32\)、query 头数 \(H_q=4\)、KV 头数 \(H_{kv}=2\)、每头维度 \(d=8\)，FFN 中间宽度和词表大小都是 64。虽然参数小到在 CPU 上几毫秒就能跑完，但现代大模型推理里最容易写错的结构——GQA、RoPE、RMSNorm 和 SwiGLU——全都在里面。</p>
+<p>每一层的计算顺序很标准：先做一次 RMSNorm，投影出 Q、K、V，给 Q 和 K 加上 RoPE，再算因果注意力和输出投影并加上残差；接着再做一次 RMSNorm，走 SwiGLU 前馈层并接残差：</p>
+$$\operatorname{MLP}(x)=x+\left[\operatorname{SiLU}\!\big(\operatorname{RMS}(x)W_g\big)\odot\big(\operatorname{RMS}(x)W_u\big)\right]W_d.$$
+<p>参考实现 <code>dense(tokens)</code> 一口气把长度为 \(T\) 的完整序列算完。注意力打分矩阵形状是 \([H_q, T, T]\)，靠下三角 mask 保证第 \(i\) 个 query 只能看到 \(j\le i\) 的 key。因为是 GQA（4 个 Q 头配 2 个 KV 头），代码里直接把每个 KV 头显式 <code>repeat</code> 两份，虽然多占一点内存，但头的对应关系一眼就能看清。</p>
+<p>为什么要先写这么一条「笨办法」？因为 <code>dense(tokens)</code> 和后面要写的分页增量引擎共享同一套权重，却完全不共享缓存索引和历史读取逻辑——它直接拿连续张量和下三角 mask 硬算。恰恰是索引、位置和 mask 最容易出 bug，两条路径在这些地方各写各的，一旦算出来的 logits 对不上，立刻就能抓现行。</p>
+<h2 id="incremental">把前向改成一次追加一个位置</h2>
+<p>真正跑推理时，不可能每吐一个词就把整段历史重算一遍。增量路径 <code>step_batch(tokens, caches)</code> 每轮只为 batch 里的每条请求喂进一个新 token：如果请求 \(r\) 的缓存里已经存了 \(s_r\) 个位置，那这个新 token 的绝对位置就是 \(s_r\)。每一层把当前算出来的 K、V 写进位置 \(s_r\)，再拿新的 query 去和该请求从 \(0\) 到 \(s_r\) 的全部有效历史做注意力。</p>
+<p>一旦把多条长短不一的请求拼进同一个 batch，问题就来了：为了做批量矩阵乘法，临时 gather 出来的 K、V 张量必须按 batch 里最长的那条补齐到长度 \(S_{\max}\)。但补出来的空位不能参与注意力——对请求 \(r\) 来说，只有 \(j \le s_r\) 是合法位置，其余补齐槽位必须在 softmax 之前把分数盖成 \(-\infty\)。很多人容易误以为「把补齐的 K、V 清零不就行了吗？」不行。因为全零的 K 算出来的内积是 \(0\)，进到 softmax 分母里照样会贡献一个 \(e^0 = 1\)，硬生生把有效位置的权重摊薄。</p>
+<figure class="engine-figure" id="mask-demo"><h3>不同历史长度，必须分别归一化</h3><div class="engine-controls"><label>A 有效长度 <input id="length-a" type="range" min="1" max="8" value="3"><output id="length-a-value">3</output></label><label>B 有效长度 <input id="length-b" type="range" min="1" max="8" value="6"><output id="length-b-value">6</output></label></div><p>假设所有合法位置的注意力分数都是 0，value 等于位置编号加 1，补齐槽位的 value 为 0。紫色格表示参与该行 softmax 归一化的位置。</p><div class="figure-scroll"><table><thead id="mask-head"></thead><tbody id="mask-rows"></tbody></table></div><div id="mask-result" class="engine-readout"></div></figure>
+<p>拖动滑块看默认状态就很直观：A 的三个有效 value 是 \([1, 2, 3]\)，等权平均后的正确输出是 \(2\)；但如果为了对齐长度为 6 的 B 补了三个零，又忘了在 softmax 前把它们 mask 掉，分母就会多出三个 \(1\)，结果被直接腰斩成 \(6/6=1\)。这也是为什么很多实现跑单条请求全绿，一上混合长度 batch 就翻车——单请求根本没有 padding 槽位，漏写 mask 也测不出来。</p>
+<p>位置编码同样要死死绑在请求自己的历史长度上。哪怕一条请求在调度队列里晾了好几个 tick 才轮到下一轮执行，它喂给 RoPE 的位置依然紧接着上一次的 \(s_r\) 连续递增。写代码时最好把四个容易撞车的整数彻底拆开命名：<strong>序列绝对位置</strong>、<strong>batch 行号</strong>、<strong>物理页号</strong>和<strong>调度 tick</strong>——它们长得都是非负整数，但混用任何一个都会埋下极难排查的静默错误。</p>
+<h2 id="pages">分页 KV：从逻辑位置找到物理槽位</h2>
+<p>如果为每条请求都按最大长度预留一块连续数组，显存很快就会被碎片和闲置空间吃光。分页 KV cache 的思路和操作系统虚拟内存如出一辙：把连续的物理显存切成固定大小的页，每页存 \(\htmlData{symbol=b}{b}\) 个 token 位置上所有层的 K 和 V；每条请求只维护一张轻量的页表，把逻辑位置 \(j\) 拆成逻辑页号 \(\lfloor j/b\rfloor\) 和页内偏移 \(j\bmod b\)，再查表落到具体的物理页。</p>
+<p>这样一来，整个物理页池可以在引擎启动时一次性分配好，请求按需随长度领页，用完即还。算一下我们这个玩具模型的物理池账本：为了方便做高精度数值对照，缓存默认用 float64（每元素 8 字节），结合层数 \(L=2\)、KV 头数 \(H_{kv}=2\)、每头维度 \(d=8\)，每个 token 位置的 K 和 V 一共占</p>
+$$m_{\mathrm{token}}=2\,L\,H_{kv}\,d\times 8=512\ \mathrm B.$$
+<p>取页大小 \(b=4\) 时，每页就是 \(2048\ \mathrm B\)；一个 3 页的微型页池总大小只有 \(6144\ \mathrm B\)，方便我们在后面手工把每一页的分配和回收盯到底。</p>
+<p>写分页写入逻辑时，有一个必须守住的顺序：<strong>先清点整个 batch 需要新增多少页、统一预留，再逐层写入，最后统一提交长度</strong>。反过来如果边写边分配，第一条请求已经往物理页里写了一半，轮到第二条才发现页池空了，缓存就会停在改了一半的脏状态里，回退极其麻烦。拆成「检查预留 → 逐层写入 → 统一把各请求的逻辑长度加 1」三步后，只要页数不够就会在动任何张量之前直接报错，整轮更新要么全部生效，要么原封不动。</p>
+<h2 id="request">一条请求的进度与容量账</h2>
+<p>进到引擎里，一条请求不再只是一串输入 ID，它同时背着三份状态：已经吃进去多少 prompt（直接由缓存长度体现）、已经吐出来多少 <code>generated</code> token（以及各自产出时的 <code>emitted</code> tick），还有它的分页缓存对象与准入额度 <code>credit</code>。推进逻辑很干脆：缓存还没覆盖完 prompt 时，每轮喂进下一个 prompt token；等 prompt 的最后一个位置刚算完，输出的 logits 就已经足够采样出第一个新 token；从下一轮开始，每次把 <code>generated</code> 末尾那个 token 喂回模型就行。</p>
+<p>这里藏着一个很容易算错 1 的边界：刚采出来的 token 已经写进了输出序列，但它的 K、V 要等到<em>下一轮</em>前向才会被算出来写进缓存。也就是说，如果一条请求的 prompt 长度是 \(P\)、最多生成 \(O\) 个新 token，当第 \(O\) 个 token 采样出来时请求立刻结束，根本不需要再为它跑一轮前向，因此它一生最多只会占用</p>
+$$P + O - 1$$
+<p>个 KV 位置。把这个上界按页大小 \(b\) 向上取整，就得到每条请求最坏情况下的页数预算 \(\lceil(P+O-1)/b\rceil\)。</p>
+<p>调度器用这个数字做<strong>准入承诺（credit）</strong>，但物理页本身仍然按需逐页领取——所以一条刚进场的请求可能手里攥着 2 页承诺，实际物理池里只占了 1 页。把「账面额度」和「实际占页」分开的好处很实在：物理页不会提前浪费，同时又能严格保证任何已准入的请求一路生成到上限都不会半路 OOM。</p>
+<h2 id="scheduler">调度循环：把请求塞进同一个 batch</h2>
+<p>有了分页缓存和准入额度，调度循环的结构就很清楚了。引擎维护三个队列：尚未到达的 <code>pending</code>、等额度的 <code>ready</code>，以及正在跑的 <code>active</code>。每个逻辑 tick 走四步：先把到达时间已到的请求挪进 <code>ready</code>；再按 FIFO 依次看队头的 <code>credit</code> 放不放得进剩余额度，放得进就准入 <code>active</code>；接着从 <code>active</code> 队头取至多 <code>batch</code> 条请求执行一次 <code>step_batch</code>；最后未跑完的放回 <code>active</code> 队尾，跑完的释放物理页并把 <code>credit</code> 退回总池。</p>
+<p>为了让代码路径最简，这个引擎连 prefill 也是逐 token 推进的，prefill 和 decode 共用同一条 <code>step_batch</code> 路径，每次前向让逻辑 tick 加 1。换成真实服务时，只要守住同一套页表和额度不变量，就可以顺手加上 chunked prefill，把同一条请求的多个 prompt token 拼进一轮里一起算。</p>
+<figure class="engine-figure" id="engine-demo"><h3>页面与准入额度怎样随请求变化</h3><p>页池共 3 页、页大小 4、batch 上限 2；点击步骤看每个逻辑 tick 的状态变化。</p><div class="figure-scroll"><table><thead><tr><th>轮次</th><th>执行请求</th><th>已分配页</th><th>本轮后承诺</th><th>产出请求</th></tr></thead><tbody id="engine-rows"></tbody></table></div><div class="engine-readout" id="engine-state"></div></figure>
+<p>翻一翻上面的演示步骤，能把「物理占页」和「账面承诺」的差别看得很清楚：前两轮 A、B 同时在跑，物理上其实只用了 2 页，但账面上已经占满了全部 3 页额度（A 占 2 页、B 占 1 页）。到第 3 轮 B 跑完退还 1 页额度后，排在 <code>ready</code> 队头的 C 需要 2 页，塞不进去，于是哪怕后面紧跟着的短请求 D 只需要 1 页，也得跟着一起干等，直到第 6 轮 A 全部结束才一并放行。</p>
+<p>这就是严格 FIFO 加上保守准入的代价：显存安全性一眼就能证出来，但短请求会被长请求卡在队头（head-of-line blocking）。如果你想在 <code>lab.py</code> 里继续改调度器，一个自然的下一步就是放开队头插队——只要扣掉所有活动请求的预留额度后还塞得下，就允许后面的短请求先跑，同时给被跳过的长请求记一个等待计数，防止它一直被饿死。</p>
 <h2 id="sampling">让随机流跟着请求走</h2>
-<p>模型输出矩阵的第 i 行属于本轮 selected[i]。采样后要按这个映射写回请求；单独的每请求随机数生成器让调度顺序改变时，随机流仍然跟随同一请求。temperature=0 走确定性的 argmax，便于先核对 dense 与 cached 的完整生成序列。</p>
-<p>对随机采样，应分别测试给定 logits 的概率变换和抽样频率，再测试引擎中的请求归属。把所有请求混在一个全局 RNG 中，会让先运行的请求消费后续随机数，改变别的请求得到的样本。保存 request ID、随机种子和采样步号，有助于重复播放同一条生成轨迹。</p>
-<h2 id="validation">建立能够定位问题的正确性证据</h2>
-<p>先逐位置比较 dense 与 cached logits，记录最大绝对误差和容差；再比较 greedy 输出。仅比较 argmax 容易漏掉问题，因为错误 logits 仍可能把同一个词排在第一名。实验中的 <code>verify()</code> 覆盖不同页大小、batch 大小、长度不齐和跨页增长，并在请求结束后检查所有页面归还。</p>
-<p>失败测试同样重要。<code>position</code> 把位置清零，应由数值对照发现；<code>mask</code> 去掉补齐 mask，需要混合长度 batch 触发；<code>leak</code> 保留结束请求的页面，由生命周期不变量发现。故障与检查一一对应，使每个断言都有明确用途。</p>
-<p>复杂引擎里的许多工程问题都能回到这些不变量：batch 压紧后请求身份仍一致，缓存键对应实际输入，异步写入完成后才能发布可读状态，取消请求后仍在运行的 kernel 需要保留其数据寿命。性能优化可以改变布局、调度和执行顺序，测试应持续检查计算结果与资源所有权。</p>
-<h2 id="exercises">练习：把实现写成可验证的账本</h2>
-<div class="engine-exercise"><h3>1. 一条请求需要承诺几页？</h3><p>prompt 长 7，最多输出 6，页大小 4。求最大缓存位置、承诺页数及末页空位。</p><details><summary>参考解答</summary><p>最多缓存 7+6−1=12 个位置，承诺 3 页，末页恰好填满。最后一个输出尚未经过前向，请求已经结束。</p></details></div>
-<div class="engine-exercise"><h3>2. 两条请求如何写入同一轮？</h3><p>A、B 缓存长度为 3、4，页大小 4，各追加一个输入。求各自绝对位置和新增页需求。</p><details><summary>参考解答</summary><p>绝对位置为 3、4。A 写入已有页的偏移 3，新增 0 页；B 写入下一逻辑页的偏移 0，新增 1 页。分配检查在该轮各层写入之前完成。</p></details></div>
-<div class="engine-exercise"><h3>3. 同 token 输出是否足以证明正确？</h3><p>参考 logits=[10,9,0]，错误实现为 [10,1,0]，greedy 都返回第一项。怎样发现这类错误？</p><details><summary>参考解答</summary><p>逐项比较 logits，第二项误差为 8；再比较 softmax，第二项的抽样概率有明显变化。独立数值参考能发现 argmax 检查遗漏的分布错误。</p></details></div>
-<div class="engine-exercise"><h3>4. 小模型缓存占多少字节？</h3><p>L=2、Hkv=2、d=8，float64，页大小 4、池 3 页。计算每 token、每页、整池大小；若改为 float32 呢？</p><details><summary>参考解答</summary><p>float64 为 512 B/token、2048 B/page、6144 B/pool；float32 每元素字节数减半，对应 256、1024、3072 B。修改 dtype 后还需重新选择数值比较容差。</p></details></div>
-<h2 id="lab">运行引擎、故障注入与测量</h2>
-<p>下载 <a href="/posts/mini-inference-engine/lab.py" download>lab.py</a> 和 <a href="/posts/mini-inference-engine/WORKBOOK.md" download>实验记录模板</a>，运行：</p><pre><code>python3 -m pip install numpy
+<p><code>step_batch</code> 返回的 logits 矩阵里，第 \(i\) 行对应的是本轮选中的 <code>selected[i]</code>，而不是某个固定请求。采样完之后，结果必须严格按这层映射写回对应请求的 <code>generated</code> 列表。如果把 <code>temperature</code> 设为 0，采样直接退化成确定性的 argmax，最适合在调试早期拿来逐字核对 <code>dense</code> 和分页缓存的完整输出。</p>
+<p>一打开随机采样，另一个隐蔽的坑就冒出来了：千万别让所有请求共用同一个全局随机数生成器（RNG）。否则只要并发请求的到达时间变了一点、调度顺序换了一下，先跑的请求就会把全局 RNG 的状态往前推走，连带改变另一条毫不相干的请求采出来的词。给每条请求各配一个独立的 RNG 就能斩断这层耦合——无论怎么重排 batch，每条请求的随机流都只跟它自己走；线上排查时，只要记下 request ID、随机种子和采样步号，就能精准复现整条生成轨迹。</p>
+<p>测采样器本身时也最好拆开来做：先脱离模型，直接喂固定 logits 验证 <code>temperature</code> 缩放、<code>top_k</code>/<code>top_p</code> 截断和大量抽样的频率是否贴合理论分布，再放进引擎里检查输出有没有张冠李戴写串请求。</p>
+<h2 id="validation">用数值对照和故障注入兜底</h2>
+<p>验证推理引擎，千万别只看最终吐出来的 token 一不一样。哪怕实现算错了 logits，只要最大值刚好还落在同一个词上，greedy 输出照样全对，把 bug 藏得严严实实。稳妥的做法是分两关：先逐位置拿分页缓存的 logits 和 <code>dense</code> 参考做数值比对，把最大绝对误差压在容差之内；再在多种页大小、batch 大小、长短混排和跨页增长的组合下跑完整生成，最后确认每条请求结束时物理页全数归还。</p>
+<p>光看测试全绿还不够，你得确认这些断言真的咬得住 bug——这就是<strong>故障注入</strong>的作用。<code>lab.py</code> 里内置了三种刻意埋雷的模式，分别考验一道防线：</p>
+<ul>
+<li><code>position</code> 把喂给 RoPE 的位置强行清零，由逐位置 logits 数值对照当场抓获；</li>
+<li><code>mask</code> 删掉 softmax 前的 padding mask，单请求测试会放它过去，必须靠混合长度 batch 才能触发；</li>
+<li><code>leak</code> 在请求完成时故意不释放物理页，由页池回收的生命周期断言拦下来。</li>
+</ul>
+<p>别看这个教学引擎只有几百行 NumPy，生产级推理引擎里最难查的一批线上故障，追到底往往都是这几条不变量破了口子：batch 压紧重排后把请求身份错位了、prefix cache 的键和实际输入对不上、异步 kernel 还没写完 KV 就把新长度发布出去了，或者请求被取消后显存提前回收，导致还在跑的 kernel 读到了脏页。无论底层的内存布局和调度策略怎么花式优化，守住「算得和整段前向一样」和「每一页显存账目清楚」这两条底线，排错就不会抓瞎。</p>
+<h2 id="exercises">练习：手算几笔状态账</h2>
+<div class="engine-exercise"><h3>1. 一条请求需要承诺几页？</h3><p>一条请求的 prompt 长 7、最多输出 6 个 token，页大小 \(b=4\)。它最多占用多少个 KV 位置？需要承诺几页？最后一页会剩几个空槽？</p><details><summary>参考解答</summary><p>最后一个输出采出来时请求立刻结束，不会再进下一轮前向，所以最多缓存 \(7+6-1=12\) 个位置。按每页 4 个位置算，需要承诺 \(\lceil 12/4\rceil=3\) 页，最后一页恰好填满，没有空槽。</p></details></div>
+<div class="engine-exercise"><h3>2. 两条请求怎么写进同一轮？</h3><p>请求 A 和 B 当前的缓存长度分别是 3 和 4，页大小 \(b=4\)，本轮各追加一个新 token。它们各自的绝对位置是多少？分别需要新领几页？</p><details><summary>参考解答</summary><p>绝对位置就是各自当前的缓存长度：A 为 3、B 为 4。A 写进已有第 0 页的偏移 3，不需要新页；B 跨进了第 1 个逻辑页的偏移 0，需要新领 1 页。这笔新增页需求会在本轮动任何一层的缓存之前统一检查并预留。</p></details></div>
+<div class="engine-exercise"><h3>3. 吐出的 token 一样，就说明算对了吗？</h3><p>参考实现的 logits 是 \([10, 9, 0]\)，有 bug 的实现算成了 \([10, 1, 0]\)，greedy 解码都返回第 0 项。怎么把这种错误揪出来？</p><details><summary>参考解答</summary><p>直接逐项比对 logits，第 1 项一眼就差了 8；哪怕只看 softmax 概率，第 1 项从接近 0.27 跌到了几乎为 0，一旦切到随机采样就会彻底走样。所以必须拿独立参考做数值误差检查，不能只靠 argmax 过关。</p></details></div>
+<div class="engine-exercise"><h3>4. 小模型的 KV 缓存一共占多少字节？</h3><p>取 \(L=2\)、\(H_{kv}=2\)、\(d=8\)，页大小 \(b=4\)、页池共 3 页。在 float64 下，每 token、每页和整池各占多少字节？换成 float32 呢？</p><details><summary>参考解答</summary><p>float64 每元素 8 字节，算下来是 \(512\ \mathrm B/\text{token}\)、\(2048\ \mathrm B/\text{page}\)、\(6144\ \mathrm B/\text{pool}\)。换成 float32 后字节数减半，分别变成 \(256\)、\(1024\) 和 \(3072\ \mathrm B\)；顺带一提，降精度后数值比对的容差（<code>atol</code>/<code>rtol</code>）也要跟着放宽，不能再套 float64 的 \(10^{-10}\)。</p></details></div>
+<h2 id="lab">动手跑一遍：对照、注错与扩展</h2>
+<p>下载 <a href="/posts/mini-inference-engine/lab.py" download>lab.py</a> 和 <a href="/posts/mini-inference-engine/WORKBOOK.md" download>实验记录模板</a>，在本地依次执行：</p><pre><code>python3 -m pip install numpy
 python3 lab.py
 python3 lab.py --demo
 python3 lab.py --fault position
 python3 lab.py --fault mask
 python3 lab.py --fault leak
-python3 lab.py --benchmark</code></pre><p>默认检查应全部通过；三次故障运行应报告对应错误被检测到。demo 中 A 的首输出 tick 为 3，B 为 1；C、D 等待容量后再准入，最后页池回到全空闲。benchmark 报告当前 CPU 上 NumPy float64 小模型的多次运行统计。</p><p>每次扩展只改变一个层面：先加跨页且长度不齐的新请求，再实现 chunk prefill，再增加 prefix sharing 或 grammar matcher。将新路径与独立 dense 参考对齐，记录请求轨迹、容量和数值误差，随后用固定负载比较执行时间。这样的实验记录可以直接指导后续 GPU 后端的实现。</p>
+python3 lab.py --benchmark</code></pre><p>跑完后对照几个关键结果：默认验证应该全绿通过，三次 <code>--fault</code> 运行则会分别报出预期的检测失败；<code>--demo</code> 里 A 在 tick 3 吐出首 token、B 在 tick 1 吐出首 token，C 和 D 经历等待后再准入，跑完后页池全部归还；<code>--benchmark</code> 用来给后续改动留一份本地 CPU 的耗时基线。</p><p>如果你想在这个骨架上继续往上搭生产引擎里的特性，建议<strong>每次只动一个层面</strong>：先往测试集里塞几条跨多页、长短悬殊的请求把边界踩实，再把逐 token prefill 改成 chunked prefill，最后再尝试 prefix sharing 或受限解码（grammar matcher）。每加完一层，先拿 <code>dense</code> 参考把数值误差和页池账目对齐，再在固定负载下看耗时变化，节奏就会非常稳。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://huggingface.co/docs/transformers/en/cache_explanation">Transformers Cache Explanation</a>：增量位置、mask 长度和 cache 更新接口。</li><li><a href="https://arxiv.org/abs/2309.06180">PagedAttention</a>：页表、共享与块生命周期。</li><li><a href="https://numpy.org/doc/stable/reference/generated/numpy.matmul.html">NumPy matmul</a>：批处理矩阵乘法的形状规则。</li><li><a href="/posts/continuous-batching/">Continuous batching</a>与<a href="/posts/sampling-structured-decoding/">采样器</a>：调度预算、输出时间及每请求状态。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main><footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"b": {"label": "b · 页大小", "description": "每个物理页为每层保存的 token 位置数。", "unit": "token/页"}}}</script><script src="/assets/article-steps.js?v=1c7283b439be"></script><script>(()=>{const $=id=>document.getElementById(id);const fmt=(v,n=2)=>Number(v).toFixed(n);const bars=(rows,max=1)=>rows.map(r=>`<div class="engine-bar"><span>${r[0]}</span><div class="engine-track"><div class="engine-fill ${r[2]||''}" style="width:${Math.max(0,Math.min(100,100*r[1]/max))}%"></div></div><span>${fmt(r[1],3)}</span></div>`).join('');
@@ -79,4 +86,4 @@ const trace=[['A,B',2,3,'B'],['A,B',2,3,'B'],['A,B',2,2,'A,B'],['A',1,2,'A'],['A
 const steps=[{title:'开始',caption:'A、B 获得共 3 页承诺；物理页面在输入写入时领取。',i:-1},...trace.map((r,i)=>({title:`Tick ${i} → ${i+1}`,caption:i===2?'B 完成，归还自己的页面和 1 页承诺。':i===5?'A 完成，释放余下 2 页承诺；下一轮可以准入 C、D。':i===11?'C 完成，所有页面与承诺回到空闲池。':`本轮执行 ${r[0]}，产出 ${r[3]}。`,i}))];
 ArticleSteps.mount('#engine-demo',{steps,render(s){$('engine-rows').innerHTML=trace.map((r,i)=>`<tr class="${i===s.i?'current':''}" style="opacity:${i>s.i?.4:1}"><td>${i}→${i+1}</td>${r.map(x=>`<td>${x}</td>`).join('')}</tr>`).join('');$('engine-state').textContent=s.i<0?'已承诺 3 页；等待执行第一轮。':`已完成 ${s.i+1} 轮。本轮执行期间占用 ${trace[s.i][1]} 页；提交结束后剩余承诺 ${trace[s.i][2]} 页。`;}});
 })();</script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

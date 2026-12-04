@@ -14,90 +14,90 @@
 @media(max-width:520px){.arch-cards{grid-template-columns:1fr}.arch-cell{font-size:12px;padding:8px 1px}.arch-result{font-size:12px}.arch-bar-row{grid-template-columns:85px 1fr 55px;font-size:12px}.arch-figure h3{font-size:18px}}
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
-<main class="wrap"><header class="post-header"><h1>一个模型到底用了多少深度：测量、剪层与提前退出</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-22">2026-10-22</time></div></header><nav class="series" data-series="hyperconnections"></nav><article class="prose"><p>一个 32 层的模型，后半段的 hidden state 看起来变化很小。把它们画在一起，相邻两层的余弦相似度甚至能达到 0.9999。这样的观察很有用：它指出了值得分析的位置。接下来要判断的，是这些微小变化携带什么信息、后续计算怎样使用它，以及真正跳过一层后，预测会发生多大变化。</p>
-<p>“用了多少深度”有几种具体含义。物理深度统计独立层，<a href="/posts/recurrent-depth/">循环深度</a>统计执行次数，表示几何描述状态之间的差异，剪层实验测量某组计算对任务的作用。把这些量分别测清楚，才能从一张相似度图走到可部署的模型。</p>
+<main class="wrap"><header class="post-header"><h1>一个模型到底用了多少深度：测量、剪层与提前退出</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-22">2026-10-22</time></div></header><nav class="series" data-series="hyperconnections"></nav><article class="prose"><p>一个 32 层的模型，跑到后半段时 hidden state 看起来几乎不动了，把相邻两层的向量拿来算余弦相似度，动辄 0.9999。看到这个数字，第一反应很容易是：后面这些层是不是在划水，直接剪掉行不行？</p>
+<p>先别急着动刀。高相似度确实圈出了值得排查的位置，但光凭它还远不够决定能不能删层——因为“一个模型到底用了多少深度”其实混着好几个不同的问题：结构上有多少独立层（物理深度），同一个块反复执行了几轮（<a href="/posts/recurrent-depth/">循环深度</a>），中间表示在几何上长得多像，预测分布在第几层就基本定型，以及真把某些层摘掉后任务效果会掉多少。下面把这几笔账拆开算清楚，再看怎么从离线测量走到能落地提速的剪层和提前退出。</p>
 <nav class="toc"><strong>目录</strong><ol><li><a href="#local">相邻状态很像，说明什么</a></li><li><a href="#geometry">从 CKA 到几何有效深度</a></li><li><a href="#carry">残差累加自带的相似性</a></li><li><a href="#prediction">预测何时开始稳定</a></li><li><a href="#intervention">怎样做一次有解释力的剪层实验</a></li><li><a href="#early-exit">LayerSkip：把提前输出训练出来</a></li><li><a href="#engineering">测量、缓存与实际收益</a></li><li><a href="#exercises">受控实验与习题</a></li></ol></nav>
 <h2 id="local">1. 相邻状态很像，说明什么</h2>
-<p>在一个 token 的位置上，把某个 block 的输入写成 \(h_l\in\mathbb R^d\)，该 block 写入的更新写成 \(\delta_l\)，输出就是 \(h_{l+1}=h_l+\delta_l\)。ShortGPT 使用 Block Influence（BI）给层排序：</p>
+<p>在单个 token 位置上，把第 \(l\) 个 block 的输入记作 \(h_l\in\mathbb R^d\)，它写进残差流的更新记作 \(\delta_l\)，输出就是 \(h_{l+1}=h_l+\delta_l\)。ShortGPT 用 <strong>Block Influence（BI）</strong>给各层排冗余度：</p>
 $$\htmlData{symbol=bi}{\operatorname{BI}_l}=1-\mathbb E_{x,t}\left[\frac{h_{l,t}^{\mathsf T}h_{l+1,t}}{\|h_{l,t}\|_2\|h_{l+1,t}\|_2}\right].$$
-<p>期望取遍校准文本 \(x\) 和其中被统计的位置 \(t\)。BI 小意味着输入输出方向接近，因而可以作为挑选剪层候选的便宜指标。还可以同时记录更新的相对大小 \(\|\delta_l\|_2/\|h_l\|_2\)，观察“方向变化小”来自什么原因。</p>
-<p>若更新与原状态正交，令 \(r=\|\delta_l\|_2/\|h_l\|_2\)，则有一个直接的关系：</p>
+<p>期望对校准文本 \(x\) 和统计到的位置 \(t\) 取平均。BI 越小，说明输入和输出的方向越贴近——算起来很便宜，拿来筛剪层候选很方便。不过顺手还要盯一眼更新的相对幅度 \(r=\|\delta_l\|_2/\|h_l\|_2\)，不然很容易误读“方向没怎么变”的真正原因。</p>
+<p>设想更新 \(\delta_l\) 和原状态 \(h_l\) 恰好正交，代入余弦公式立刻得到：</p>
 $$\cos(h_l,h_l+\delta_l)=\frac{1}{\sqrt{1+r^2}},\qquad
 1-\cos(h_l,h_l+\delta_l)\approx\frac{r^2}{2}\quad(r\text{ 很小}).$$
-<p>原状态积累得越大，一个固定大小的新特征就越难改变整体方向。后续层读取的是向量的具体分量，某个很小的分量仍然可以产生很大的 logit 变化。</p>
-<p>构造一个可以手算的例子：\(h=(10,0)\)，新增特征 \(\delta=(0,0.1)\)。二者相加后的方向与 \(h\) 几乎相同。让二分类读出只使用第二维，权重为 \(w=(0,20)\)，正类 logit 就从 0 变成 2，概率从 0.5 变成约 0.881。向量变化在几何上很小，预测作用却十分明确。</p>
-<figure class="article-figure arch-figure" id="effective-feature"><h3>一个很小的分量，怎样改变预测？</h3><p class="arch-note">输入固定为 h = (10, 0)，紫色竖线表示写入 δ = (0, ε)。读出权重 w = (0, g)，正类概率为 sigmoid(gε)，目标类别为 1。</p><div class="arch-controls"><label>新增特征 ε<input id="effective-epsilon" type="range" min=".05" max="1" step=".05" value=".1"><output id="effective-epsilon-value"></output></label><label>读出增益 g<input id="effective-gain" type="range" min="1" max="40" step="1" value="20"><output id="effective-gain-value"></output></label></div><svg id="effective-feature-svg" viewBox="0 0 320 245" role="img" aria-label="二维残差状态、新增特征与读出方向"></svg><div class="arch-result" id="effective-feature-result"></div><figcaption>横轴是第一维，纵轴是第二维，坐标比例分别标在轴上。逐步查看新增特征、读出概率和删除更新后的损失。</figcaption></figure>
-<p>这给剪层提供了一个明确的后续步骤：先利用相似度找到候选，再直接干预计算，比较最终损失。对包含少量关键 token 的任务，还要单独观察这些位置，避免被大量容易预测的标点与常用词平均掉。</p>
+<p>注意这里掉得是平方级：只要更新的模长是原状态的 \(1\%\)（\(r=0.01\)），BI 就只有 \(5\times 10^{-5}\)。越往深层走，残差流里攒下的范数越大，同样大小的新特征就越掰不动整体方向。<strong>问题在于，下游读的并不是向量的整体夹角，而是特定方向上的分量</strong>——一个在总长度里不起眼的小分量，照样可以把 logit 掀翻。</p>
+<p>拿一个能心算的二维例子就能看明白：设原状态 \(h=(10,0)\)，这一层只往第二维写入 \(\delta=(0,0.1)\)。算下来 \(r=0.01\)，更新前后的余弦相似度高达 0.99995，BI 只有 0.00005，放在冗余榜单上几乎像个空转层。可如果二分类读出头专盯第二维，权重为 \(w=(0,20)\)，这 0.1 的微小增量就能把正类 logit 从 0 推到 2，预测概率从 0.5 拉到约 0.881；真把这一层跳过去，交叉熵损失立马多出约 0.566 nats。</p>
+<figure class="article-figure arch-figure" id="effective-feature"><h3>一个很小的分量，怎样改变预测？</h3><p class="arch-note">输入固定为 h = (10, 0)，紫色竖线表示写入 δ = (0, ε)。读出权重 w = (0, g)，正类概率为 sigmoid(gε)，目标类别为 1。</p><div class="arch-controls"><label>新增特征 ε<input id="effective-epsilon" type="range" min=".05" max="1" step=".05" value=".1"><output id="effective-epsilon-value"></output></label><label>读出增益 g<input id="effective-gain" type="range" min="1" max="40" step="1" value="20"><output id="effective-gain-value"></output></label></div><svg id="effective-feature-svg" viewBox="0 0 320 245" role="img" aria-label="二维残差状态、新增特征与读出方向"></svg><div class="arch-result" id="effective-feature-result"></div><figcaption>横轴是第一维，纵轴是第二维，注意两轴刻度不同。可以拖动滑块，对比新写入的特征幅度、读出概率与删层后的损失增量。</figcaption></figure>
+<p>所以 BI 顶多当一份便宜的初筛名单，想确认某层能不能删，终究得直接跳过去看最终损失。另外，如果任务成败押在少数关键 token 上（比如代码括号、最终答案、工具名），评估时必须把这些位置单独拎出来看，否则它们的波动早就被满屏好猜的虚词和标点给平均掉了。</p>
 <h2 id="geometry">2. 从 CKA 到几何有效深度</h2>
-<p>逐 token 余弦比较的是同一个坐标系里的两个向量。想比较整批输入在两层里的表示结构，可以使用 linear CKA。对固定的一组 \(n\) 个样本位置，收集第 \(l\) 层表示 \(H_l\in\mathbb R^{n\times d}\)，每一行对应一个位置，每一列先减去它在这些样本上的均值。两层的 CKA 为：</p>
+<p>逐 token 余弦只认同一个坐标系里的方向——哪怕某层只是把整个表示旋转了个角度，余弦也会大幅掉下来，尽管样本之间的相对关系其实没变。想剥离坐标旋转和整体缩放，直接比较整批样本在两层里的表示几何，常用的工具是 <strong>linear CKA</strong>。挑定同一组 \(n\) 个样本位置，把第 \(l\) 层的表示排成矩阵 \(H_l\in\mathbb R^{n\times d}\)（每行一个位置），每列先减去这批样本的均值，再算两层之间的相似度：</p>
 $$\htmlData{symbol=cka}{\operatorname{CKA}}(H_i,H_j)=
 \frac{\|H_i^{\mathsf T}H_j\|_F^2}{\|H_i^{\mathsf T}H_i\|_F\,\|H_j^{\mathsf T}H_j\|_F}.$$
-<p>\(\|\cdot\|_F\) 是 Frobenius 范数，即矩阵元素平方和的平方根。这里比较的是样本之间的表示结构；对某层整体乘一个非零标量或做正交坐标变换，CKA 保持不变。所有层必须使用同一批样本位置，中心化也必须按相同规则完成。</p>
-<p>设统计 \(L\) 个 block 输出，编号 1 到 \(L\)，把间隔 \(k\) 层的平均相似度记成 \(\rho(k)\)：</p>
+<p>其中 \(\|\cdot\|_F\) 是 Frobenius 范数（矩阵所有元素平方和的平方根）。只要对某层整体乘一个非零常数，或者右乘任意正交矩阵做旋转，CKA 都纹丝不动——前提是各层对齐同一批样本位置，且按同一规则做完列中心化。</p>
+<p>有了任意两层的相似度，就能把整个 \(L\) 层网络的表示矩阵压缩成一个标量。把第 1 到第 \(L\) 个 block 的输出拿出来，先按层间隔 \(k\) 算出平均相似度：</p>
 $$\rho(k)=\frac{1}{L-k}\sum_{l=1}^{L-k}\operatorname{CKA}(H_l,H_{l+k}),\qquad 1\le k\lt L.$$
-<p>近年的一种几何有效深度定义，将这些相似度聚合成一个数：</p>
+<p>再把不同间隔的 \(\rho(k)\) 按层对数量加权汇总，就得到近来常被提到的<strong>几何有效深度</strong>：</p>
 $$\htmlData{symbol=effective}{D_{\mathrm{eff}}}=
-\frac{L}{1+2\sum_{k=1}^{L-1}\left(1-\frac{k}{L}\right)\rho(k)}.$$
-<p>权重 \(1-k/L\) 对应这个间隔有多少对层可供比较。若不同层的表示结构完全不相关，分母为 1，得到 \(D_{\mathrm{eff}}=L\)；若所有层的 CKA 都为 1，得到 \(D_{\mathrm{eff}}=1\)。对于普通非退化输入，它落在 1 到 \(L\) 之间，描述的是这组累计状态的相似性。</p>
-<p>这个数需要配套的参考构造。Transformer 的状态把过去的更新一路相加，即使每层都产生全新的信息，累计状态也会天然共享很多成分。把这样的累加过程先算一遍，才知道实测数值处在什么位置。</p>
+\frac{L}{1+2\sum_{k=1}^{L-1}\left(1-\frac{k}{L}\right)\rho(k)}
+=\frac{L^2}{\sum_{i=1}^{L}\sum_{j=1}^{L}\operatorname{CKA}(H_i,H_j)}.$$
+<p>写成右侧的等价形式更直观：权重 \(1-k/L\) 恰好把所有层对补齐，让 \(D_{\mathrm{eff}}\) 等于整个 \(L\times L\) CKA 矩阵所有元素平均值的倒数（对角线恒为 1）。两个极端一目了然：如果各层表示完全无关，矩阵只在对角线上是 1，于是 \(D_{\mathrm{eff}}=L\)；如果所有层完全一样，矩阵全为 1，于是 \(D_{\mathrm{eff}}=1\)。一般模型落在 1 和 \(L\) 之间。</p>
+<p>但拿到这个数字后，千万别急着下结论。假设一个 24 层模型测出 \(D_{\mathrm{eff}}=2\)，是不是说明剩下 22 层白干了？不一定。残差流本来就是把过去每一层的更新一路往上加，哪怕每层都在往里写全新的信息，累计状态也天然共享了一大截共同前缀。在评判实测数字高低之前，得先把这条“纯累加基线”算出来。</p>
 <h2 id="carry">3. 残差累加自带的相似性</h2>
-<p>取 \(L\) 组已经中心化的更新矩阵 \(U_1,\ldots,U_L\in\mathbb R^{n\times d}\)。为了能精确计算，让每组满足 \(U_l^{\mathsf T}U_l=I_d\)，不同组满足 \(U_i^{\mathsf T}U_j=0\)。这些条件可以通过足够高维样本空间中的正交列构造出来。初态为零，累计状态为：</p>
+<p>我们来搭一个最干净的理想实验：取 \(L\) 组已经列中心化的更新矩阵 \(U_1,\ldots,U_L\in\mathbb R^{n\times d}\)，要求每组单位正交（\(U_l^{\mathsf T}U_l=I_d\)），而且任意不同层之间彻底正交（\(U_i^{\mathsf T}U_j=0\)）——只要样本数足够多，在高维空间里很容易用 QR 分解构造出来。从零初态出发，把它们一路累加：</p>
 $$H_l=\sum_{j=1}^lU_j.$$
-<p>每次都加入一组与历史正交的新特征。对于 \(i\le j\)，交叉项全部为零，因此：</p>
+<p>换句话说，这个模型<strong>每一层都在注入 100% 全新的正交特征，一点冗余都没有</strong>。可如果我们去测累计状态 \(H_i\) 和 \(H_j\)（设 \(i\le j\)），交叉项全消掉之后只剩下共同的前 \(i\) 份更新：</p>
 $$H_i^{\mathsf T}H_j=iI_d,\quad
 H_i^{\mathsf T}H_i=iI_d,\quad
 H_j^{\mathsf T}H_j=jI_d,
 \qquad \operatorname{CKA}(H_i,H_j)=\frac{i}{j}.$$
-<p>两层状态的相似性来自共享的前 \(i\) 份更新。把这些值代入有效深度，注意每个无序层对恰好计一次：</p>
+<p>哪怕更新彼此正交，累计状态的 CKA 依然是实打实的 \(i/j\)。把它代回 \(D_{\mathrm{eff}}\) 的定义，每对无序层 \((i,j)\) 恰好计两次：</p>
 $$\begin{aligned}
 D_{\mathrm{eff}}
 &=\frac{L}{1+\frac{2}{L}\sum_{j=2}^{L}\sum_{i=1}^{j-1}\frac{i}{j}}\\
 &=\frac{L}{1+\frac{2}{L}\sum_{j=2}^{L}\frac{j-1}{2}}
 =\frac{2L}{L+1}.
 \end{aligned}$$
-<p>当 \(L=6\) 时，结果约为 1.714；即使把层数增大到 24，也只有 1.92。与此同时，更新集合里一直在增加新的正交成分。这个算例给几何量的解释建立了标尺：累计状态高度相似，可以与持续产生新特征同时发生。一个可用的剪层方案，还要通过任务干预检验。</p>
-<figure class="article-figure arch-figure" id="effective-carry"><h3>每层都添新特征，累计状态依然相似</h3><p class="arch-note">矩阵的第 i 行、第 j 列显示 CKA(Hᵢ,Hⱼ)。初态携带量 γ 控制各层共同保留的起始表示；更新相关度 c 控制新写入成分之间的共享比例。</p><div class="arch-controls"><label>初态携带量 γ<input id="effective-gamma" type="range" min="0" max="8" step="1" value="0"><output id="effective-gamma-value"></output></label><label>更新相关度 c<input id="effective-correlation" type="range" min="0" max="1" step=".1" value="0"><output id="effective-correlation-value"></output></label></div><div class="arch-matrix" id="effective-carry-matrix"></div><div class="arch-result" id="effective-carry-result"></div><figcaption>从第一层开始逐步加入状态。默认 γ = c = 0，每份更新与其他更新正交；对角线始终为 1。紫色表示本次新增的行与列。</figcaption></figure>
-<p>图里的可控构造也可以写成解析式。让初态 \(H_0\) 与所有更新成分正交、\(H_0^{\mathsf T}H_0=\gamma I\)，并让更新矩阵满足 \(U_a^{\mathsf T}U_a=I\)，不同更新满足 \(U_a^{\mathsf T}U_b=cI\)（\(a\ne b\)）。则：</p>
-$$H_i^{\mathsf T}H_j=\left[\gamma+cij+(1-c)\min(i,j)\right]I.$$
-<p>将这个系数平方，再除以两边的自 Gram 系数，就得到图中的 CKA。增大初始携带量或更新相关度，都能改变累计状态的有效深度。真实模型的分析应相应记录初态、每层更新范数和更新之间的相关性；拿相同的规模曲线生成参考数据，比较会更有解释力。</p>
+<p>结果非常反直觉：当 \(L=6\) 时，\(D_{\mathrm{eff}}=12/7\approx 1.714\)；堆到 24 层，也不过 1.92；<strong>就算把网络堆到无限深，累计状态的 \(D_{\mathrm{eff}}\) 永远撞在 2 这条天花板上。</strong>与此同时，如果直接测单层更新集合 \(\{U_l\}\) 本身，有效深度稳稳等于 \(L\)。这说明累计状态看起来“高度相似”，完全可以和“每层都在持续产生新特征”同时成立。</p>
+<figure class="article-figure arch-figure" id="effective-carry"><h3>每层都添新特征，累计状态依然相似</h3><p class="arch-note">矩阵的第 i 行、第 j 列显示 CKA(Hᵢ,Hⱼ)。初态携带量 γ 控制各层共同保留的起始表示；更新相关度 c 控制新写入成分之间的共享比例。</p><div class="arch-controls"><label>初态携带量 γ<input id="effective-gamma" type="range" min="0" max="8" step="1" value="0"><output id="effective-gamma-value"></output></label><label>更新相关度 c<input id="effective-correlation" type="range" min="0" max="1" step=".1" value="0"><output id="effective-correlation-value"></output></label></div><div class="arch-matrix" id="effective-carry-matrix"></div><div class="arch-result" id="effective-carry-result"></div><figcaption>从第 1 层逐层累加状态。默认 γ = c = 0 时每份更新彼此正交，对角线恒为 1，紫色标出当前新增的行与列。</figcaption></figure>
+<p>再往真实模型靠一步，把非零初态和层间相关也放进这个构造：让初态 \(H_0\) 与所有更新正交且 \(H_0^{\mathsf T}H_0=\gamma I_d\)，每层更新仍满足 \(U_a^{\mathsf T}U_a=I_d\)，但不同层之间带相关度 \(U_a^{\mathsf T}U_b=cI_d\)（\(a\ne b\)）。展开内积，重合项有 \(\min(i,j)\) 个、交叉项有 \(ij-\min(i,j)\) 个，直接得到解析式：</p>
+$$H_i^{\mathsf T}H_j=\left[\gamma+cij+(1-c)\min(i,j)\right]I_d.$$
+<p>因为所有矩阵都是单位阵的倍数，维度因子在分子分母里正好消掉，把这个标量系数平方再除以两边的自内积系数，就是交互图里的精确 CKA。拉高初态携带量 \(\gamma\) 或更新相关度 \(c\)，都会把各层拉得更像，把 \(D_{\mathrm{eff}}\) 进一步往 1 压。所以分析真实模型时，别只盯着一条裸的 CKA 曲线——把初态能量、每层更新范数和更新相关性一并量出来，照着同样的尺度生成参考累加基线，才能把“残差结构自带的相似性”和“层间真的重复劳动”剥开。</p>
 <h2 id="prediction">4. 预测何时开始稳定</h2>
-<p>几何量之后，可以进一步检查各层已经包含多少可直接读出的预测信息。最简单的 logit lens 把最终 normalization 和词表投影应用到中间状态：</p>
+<p>单看表示几何容易被残差累加糊弄，那不如换个更直接的问题：跑到第 \(l\) 层时，模型心里是不是已经知道下一个 token 是什么了？最简单的做法是 <strong>logit lens</strong>——直接把最后一层的归一化和词表投影套在中间状态 \(h_l\) 上：</p>
 $$p_l=\operatorname{softmax}\!\left(W_{\mathrm{out}}\operatorname{Norm}_{\mathrm{final}}(h_l)\right).$$
-<p>这里 \(p_l\) 是词表上的概率分布，\(h_l\) 是当前 token 在第 \(l\) 层的状态。与最终分布 \(p_L\) 比较，可以记录 top-k 重合率，以及方向明确的 KL：</p>
+<p>拿到中间层分布 \(p_l\) 后，把它和完整模型的最终分布 \(p_L\) 对比：一方面可以看 top-\(k\) 候选重合了多少，另一方面可以算以最终分布为基准的 KL 散度：</p>
 $$\operatorname{KL}(p_L\|p_l)=\sum_v p_L(v)\log\frac{p_L(v)}{p_l(v)}.$$
-<p>若最终分布为 \((0.9,0.1)\)，中间分布为 \((0.6,0.4)\)，它们的 top-1 已经相同，KL 仍约为 0.226 nats。若一个应用在意采样分布，概率变化就值得继续测；若只做 greedy 分类，决策一致率又是一个直接相关的指标。</p>
-<p>最终读出层主要在最终表示上训练，中间层的坐标分布可能不同。可以固定同一套 logit lens 观察变化，也可以用独立训练集拟合逐层探针，并在独立评估集测可读出信息。两种协议测量的对象不同，需要连同 normalization、读出是否训练、选取位置和停止阈值一起记录。</p>
-<p>一些研究把子层更新与已有残差的余弦 \(\cos(\delta_l,h_l)\) 由负转正的位置、KL 降到指定水平的层、top-k 重合率超过阈值的层，都称作有效深度。这里的余弦直接比较新写入与旧状态；前面的 BI 比较整个 block 的输入输出方向。使用这些结果时，保留具体的操作定义最清楚：例如“KL 首次低于 0.05 的层”。跨任务比较还应画出完整曲线，检查阈值附近的小变化是否足以改变结论。</p>
+<p>别把这两个指标混为一谈。举个极简的二分类例子：最终分布是 \((0.9,0.1)\)，中间层是 \((0.6,0.4)\)，它们的 top-1 早就对上了，但 KL 依然有约 0.226 nats。如果业务要靠采样生成，这 0.226 nats 的概率漂移就不能当没看见；反过来，只做 greedy 分类或解码时，argmax 对上其实就已经够用。</p>
+<p>用 logit lens 还有一个坑：\(W_{\mathrm{out}}\) 和 \(\operatorname{Norm}_{\mathrm{final}}\) 毕竟只针对最后一层的表示训过，中间层哪怕已经把信息算出来了，坐标系没对齐也会读出高损失。因此常见两套协议——直接套用冻结的最终读出头，或者在独立训练集上为每层拟合线性探针（如 tuned lens），再到独立评估集上打分。前者测的是“状态离最终输出坐标系还有多远”，后者测的是“信息本身是不是已经到位”；报告结果时把读出方式、是否过最终 Norm 以及统计的 token 位置写清楚，数字才能横向比。</p>
+<p>文献里同样叫“有效深度”的，其实还有好几种口径：有人看子层更新与已有残差的夹角 \(\cos(\delta_l,h_l)\) 何时由负转正（注意它比的是新写入 \(\delta_l\) 和旧状态 \(h_l\)，跟第 1 节比输入输出的 BI 不是一回事），有人看 KL 首次跌破 0.05 的层，也有人看 top-\(k\) 重合率过线的层。引用这类数字时，直接报出具体操作定义比笼统叫“有效深度”靠谱得多；跨任务对比也最好画出整条随层数变化的曲线——很多曲线在阈值附近平得像高原，阈值抖动一点点，截出来的层号就能跳开好几层。</p>
 <h2 id="intervention">5. 怎样做一次有解释力的剪层实验</h2>
-<p>对第 \(l\) 层做干预，最直接的操作是把它的更新置零，让 \(h_{l+1}=h_l\)，然后完整执行后面的层。若删除的是连续 \(m\) 层，就将这一段的输入直接接到下一层。后续 attention、MLP 和 normalization 都要从改变后的状态重新计算。</p>
-<p>ShortGPT 按校准集上的 BI 排序，优先移除低 BI 层。另一条路线对候选连续区间的输入输出计算角距离，挑选相似的边界，再用少量训练修复模型。前者适合选择若干分散 block，后者显式寻找可整体跨越的区间。这两种选择都可以与真正的删层结果比较，检验指标是否把候选排对了。</p>
-<p>令 \(S\) 为被删除的层集合，评价集上的平均负对数似然为 \(\mathcal L\)。任务影响可以写成：</p>
+<p>前面都在“看”模型，现在轮到真正“动手”了。对第 \(l\) 层做干预最直接的办法就是把它的更新置零，令 \(h_{l+1}=h_l\)，后面的 attention、MLP 和 normalization 全都基于这个改动后的状态重新往前算；如果砍的是连续 \(m\) 层，就把这段的输入直接跨接到出口。</p>
+<p>至于挑哪些层下手，常见两条路线：ShortGPT 按校准集上的 BI 从小到大挑若干分散的 block；另一条路线（如 Gromov 等人）按候选连续区间的首尾角距离挑最“平”的一段整块跨过，再配少量数据做修复微调。不管用哪种启发式，它们都只是排序猜想——到底排得准不准，得拿真实删层后的任务损失来验。设 \(S\) 是删掉的层集合，\(\mathcal L\) 是评估集上的平均负对数似然，删层代价记作：</p>
 $$\htmlData{symbol=ablation}{\Delta\mathcal L(S)}=\mathcal L(\text{删除 }S\text{ 后的模型})-\mathcal L(\text{完整模型}).$$
-<p>\(\Delta\mathcal L\) 的单位是 nats/token。若关心代码、数学或工具调用，还要分别测这些任务的成功率；平均语言建模损失会把各类 token 混在一起。剪层位置应只在校准集上选择，最终得分留给独立测试集，修复训练也使用单独的数据。</p>
-<p>多个层的作用会相互依赖。一个简单的标量网络先做 \(h\leftarrow h+u\)，再做 \(h\leftarrow h-h\)，最终为零。只删除第一步，输出仍为零；只删除第二步，输出为 \(h_0+u\)；两步都删掉，输出为 \(h_0\)。单层干预结果相加，无法给出这个组合的输出。实际剪层可以逐轮更新候选排序，或显式评估几组联合删除方案。</p>
-<p>修复训练同样需要对照。给完整模型和删层模型相同的继续训练 token 数与优化配置，分别记录修复前后质量及实际训练 FLOPs。删层模型每个 token 的计算较少，因此还可以另做固定 FLOPs 的对照，允许它在相同计算预算下多训练一些 token。这样可以看清收益来自删层、追加训练还是二者的组合。还可以保留一个随机删层基线，比较相似度选择带来的实际价值。</p>
+<p>单位是 nats/token。如果关心代码、数学或工具调用，千万别只看全文本平均 NLL——这些能力往往在平均困惑度还没明显抬头时就已经断崖下跌，必须单独测任务成功率。数据集也要切干净：选层只在校准集上做，修复微调吃另一份数据，最终打分留给完全独立的测试集。</p>
+<p>这里还藏着一个很容易翻车的假设：<strong>以为删掉多层的影响等于单层影响之和</strong>。看一个两层标量网络就破功了——从初态 \(h_0\) 出发，第一层做 \(h\leftarrow h+u\)，第二层做 \(h\leftarrow h-h\) 把自己清零。单删第一层，输出还是 0，看起来完全多余；单删第二层，输出变成 \(h_0+u\)；可要是两层一起删，输出是 \(h_0\)，既不是 0 也不等于两次单删偏差相加。实际剪层时，每摘掉一层，后面残差流的分布就已经变了，所以按初始 BI 榜单一口气砍多层的误差会越积越大，稳妥的做法是逐轮重算指标再挑下一层，或者直接把几组联合删层方案拉出来实测。</p>
+<p>如果剪完层还打算做一轮修复训练（healing），对照实验一定要设齐，否则很容易把“多喂了数据”的功劳算到剪层头上。至少留出三组参照：先加一条<strong>随机删层</strong>基线，确认排序指标真的比瞎选强；再把完整模型和剪层模型放到<strong>相同续训 token 数和优化配置</strong>下对比修复前后得分，看清净掉点是多少；因为剪层模型每个 token 算得更省，还可以再补一组<strong>固定训练 FLOPs</strong> 的对照，让剪层模型在同等算力预算下多训一些 token，把“剪层本身”和“追加算力”两笔账彻底分开。</p>
 <h2 id="early-exit">6. LayerSkip：把提前输出训练出来</h2>
-<p>永久删层减少所有请求执行的网络；提前退出允许不同输入使用不同深度。要让较浅层可靠输出，可以在训练期间对中间层施加预测损失，并让模型适应层被跳过的情况。LayerSkip 将随深度增加的 layer dropout 与共享读出头的 early-exit loss 结合起来，使浅层状态也能支撑预测。</p>
-<p>若在第 \(e\) 层直接输出，最终质量由这个浅层出口决定。还有一种用法是 self-speculative decoding：前 \(e\) 层先草拟多个 token，剩余层批量验证；已经完成的前半段状态和 KV 可以复用。草稿与完整模型之间的匹配度决定接受率，而批量验证负责把输出保持在完整模型的目标分布上。具体接受、纠正采样和回退规则可接着看<a href="/posts/speculative-decoding/">投机解码</a>。</p>
-<p>这里有一个很实用的工程问题：把出口提前，单次草拟会更便宜，但草稿质量可能下降；把一次草拟的 token 数加大，验证成本更容易摊薄，但被拒绝的尾部也可能变长。以每轮实际保留下来的 token 数 \(A\) 为分母，估算单 token 时间：</p>
+<p>永久删层对所有 token 一刀切，简单题和难题都走一样浅的网络；<strong>提前退出（early exit）</strong>则想按难度动态分配深度。但从第 4 节也能看出来，普通模型没在浅层训过直接输出，生硬截断往往掉点严重。<strong>LayerSkip</strong> 干脆在训练期就把这件事做实：越靠后的层给越高的 layer dropout 概率，同时让中间层共享最终输出头计算 early-exit loss，逼着模型尽早把可用预测写进残差流，并适应后半段层被跳过的情况。</p>
+<p>推理时有两种截然不同的用法。一种是<strong>直接早退</strong>：跑到第 \(e\) 层就直接吐词，省算力，但输出质量上限就卡在第 \(e\) 层。另一种是 <strong>self-speculative decoding（自投机解码）</strong>：先用前 \(e\) 层当草稿模型一口气草拟多个 token，再交给剩余的后半段层一次性批量验证——而且前半段已经算完的 hidden state 和 KV cache 全都能直接复用，省掉了额外维护一个独立小模型的显存和词表对齐麻烦。只要走标准的拒绝采样与纠正规则，最终输出就能严格保持在完整模型的目标分布上（具体接受、纠正和回退细节可接着看<a href="/posts/speculative-decoding/">投机解码</a>）。</p>
+<p>真正跑起来，这里卡着一个很直接的权衡：出口层 \(e\) 往前挪，单步草拟变便宜，可草稿质量往下掉、接受率跟着缩水；每轮多草拟几个 token，验证开销更容易摊薄，但一旦前面猜错，后面全白算。记每轮实际保留下来的 token 数为 \(A\)，单 token 的平均耗时可以写成：</p>
 $$t_{\mathrm{token}}\approx
-\frac{t_{\mathrm{draft}}+t_{\mathrm{verify}}+t_{\mathrm{bookkeeping}}}{\mathbb E[A]}.$$
-<p>三个时间分别是草拟、验证与缓存/调度管理的耗时。测试时联合扫描退出层和草稿长度，并记录接受长度分布、端到端延迟和峰值显存。训练过早退的 checkpoint、任务分布、temperature 也要保持明确。官方实现同时提供 correctness 检查与这两个参数的网格扫描，这对应的是普遍的质量与执行开销权衡。</p>
-<p>验证拒绝草稿后，缓存必须回到真正接受的前缀：前半段与后半段的 KV 长度、位置编号和后续草拟输入要一起恢复。用包含强制拒绝路径的小测试，可以分别核对每层缓存长度与下一步 logits。greedy 模式适合逐 token 对齐测试；随机采样则评估目标分布和接受算法，同分布的采样过程可以生成不同的具体序列。</p>
+\frac{t_{\mathrm{draft}}+t_{\mathrm{verify}}+t_{\mathrm{bookkeeping}}}{\mathbb E[A]},$$
+<p>分子三项分别是草拟、批量验证和缓存/调度管理的开销。调优时不能拆开拍脑袋，必须联合扫一遍退出层 \(e\) 和草稿长度的二维网格，同时盯紧接受长度分布、端到端延迟和峰值显存——而且同一组最优参数换个任务或调高 temperature（随机性变大、接受长度 \(\mathbb E[A]\) 缩水）就可能失效，测试条件得固定死。</p>
+<p>实现自投机解码最容易踩的坑，是<strong>草稿被拒后的状态回滚</strong>。一旦第 \(k\) 个草拟 token 没通过验证，前半段和后半段每一层的 KV cache 长度、位置编码索引以及下一轮草拟的输入，都必须分毫不差地退回真正被接受的前缀；错一位就会静默污染后面的所有生成。上线前最好写一个会强制触发拒绝路径的单元测试，逐层核对 cache 长度与下一步 logits：greedy 模式下，输出必须和完整模型逐 token 严丝合缝；随机采样则不能比逐词一致（同分布采样本来就会走出不同序列），而要单独验证接受逻辑和目标分布无偏。</p>
 <h2 id="engineering">7. 测量、缓存与实际收益</h2>
-<p>收集表示本身可能占用大量显存。若保存 \(L=32\) 层、\(n=8192\) 个位置、\(d=4096\) 维的 BF16 状态，原始张量就有 2 GiB。先固定少量代表性位置，再按层或按批转移到 CPU；若按数据批累积协方差，还需要累计总和与样本数，最后用全局均值中心化。直接把每个小批各自中心化后相加，会得到另一种统计量。</p>
-<p>有限样本还会带来一个统计效应：即使两组特征由独立随机过程产生，经验 CKA 通常也会有正偏，尤其当特征宽度 \(d\) 相对样本数 \(n\) 较大时。前面的正交更新构造通过精确的零交叉项得到闭式参考；真实测量可以另外生成相同 \(n,d\) 的独立随机矩阵，并增加样本量，观察经验基线如何变化。这样能分开有限样本的几何效应与真实表示的关联。</p>
-<p>比较 CKA 的两种实现也有意义：特征空间需要 \(d\times d\) 交叉矩阵，样本空间可以使用 \(n\times n\) Gram 矩阵；根据 \(n\) 与 \(d\) 的大小选择较小的一侧。测量时保持 token 对齐，排除 padding，并分别记录首位置、末位置、普通文本和关键预测位置。对每个样本向量做单位范数归一化、移除某个主成分，都属于额外的实验条件，应与原始结果并列报告。</p>
-<p>干预实验中的 KV 生命周期尤其重要。删掉一层后，后续层处理的历史表示随之改变；继续使用完整模型留下的后续层缓存，会混入另一条计算路径。对固定剪层配置，重新 prefill，并用同一配置逐 token 解码。比较完整前向与缓存解码的 logits，能检验层重编号、cache slot 和位置编码是否匹配。</p>
-<p>完整 block 的删除有直接的执行优势：相应的 attention、MLP 和 KV 层条目都可以移走，保留部分仍能使用原来的稠密 kernel。实际加速受未删除的 embedding、输出头、调度和通信影响。例如假设固定开销 2 ms，每层 0.1 ms，32 层总时间为 5.2 ms；删到 24 层后为 4.4 ms，加速约 1.18 倍。这些是计算例子的输入，GPU 实测还应固定 batch、上下文长度与采样条件。</p>
-<p>改变残差结构时，也要重新选择测量位置。<a href="/posts/hyper-connections/">HC</a> 与 <a href="/posts/manifold-hyper-connections/">mHC</a> 有多路状态，<a href="/posts/attention-residuals/">AttnRes</a> 显式聚合深度历史。可以测各分支实际读入的表示，也可以测展平的多路状态，但这些对象应分别命名，并用相同输入和适配该结构的参考构造比较。<a href="/posts/iquest-q1/">IQuest-Q1 的 Stable SplitNorm</a> 在 attention 前归一化残差基底，测量时应分别记录归一化前后的状态。最终仍由任务质量、计算量与干预结果共同判断结构的作用。</p>
+<p>真要把这套测量和剪层跑在几十亿参数的大模型上，工程里处处都是容易悄悄算错的细节。</p>
+<p>首先是<strong>采集显存和全局中心化</strong>。把 \(L=32\) 层、\(n=8192\) 个 token、\(d=4096\) 维的 BF16 激活全留在显存里，光原始张量就要吃掉 2 GiB。实操里通常只抽固定的一批代表性位置，按层或按批挪回 CPU；如果数据量大到必须流式累积协方差，记得同时累加样本数 \(n\)、列总和与未中心化的分批乘积 \(X_b^{\mathsf T}Y_b\)，最后统一减去全局均值外积——千万别把每个小批各自中心化后直接相加，那样会把批次均值之间的组间协方差整个丢掉。</p>
+<p>算 CKA 时还有两个容易忽视的坑。一是<strong>选对矩阵尺寸</strong>：特征空间算 \(d\times d\) 的交叉矩阵 \(H_i^{\mathsf T} H_j\)，样本空间算 \(n\times n\) 的 Gram 矩阵 \(H_i H_i^{\mathsf T}\) 和 \(H_j H_j^{\mathsf T}\)，两者数学完全等价，谁小按谁算就行。二是<strong>有限样本正偏</strong>：只要特征维度 \(d\) 相对样本数 \(n\) 不够小，哪怕两组特征完全独立随机，经验 CKA 也会系统性地大于零。最省事的自检方法是拿同样 \((n,d)\) 形状的独立高斯矩阵算一遍基线，再把 \(n\) 翻倍看数值掉不掉，就能分清看到的相关性是真结构还是维度效应。采样口径也要干净：对齐 token、剔除 padding，把序列首位置（常带 attention sink）、末位置、普通正文和关键预测位置拆开记；要是顺手做了单位范数归一化或移除某个主成分，结果务必和原始版本并列放出来。</p>
+<p>轮到剪层推理，<strong>KV cache 的生命周期</strong>最容易出隐蔽 bug。删掉第 \(l\) 层后，后面所有层吃到的历史状态已经彻底变了，绝不能偷懒复用完整模型 prefill 留下的后续层缓存。每换一组剪层配置，都要重新 prefill 并用同一配置逐 token 解码；跑完顺手拿“整段前向”和“带 cache 逐 token 解码”的 logits 做对齐检查，层重编号、cache slot 和位置编码有没有错位一眼就能看出来。</p>
+<p>至于<strong>真实加速能兑现多少</strong>，删整层最大的好处是干净——对应的 attention、MLP 和这一层的 KV cache 一起消失，剩下的层照跑原来的稠密 kernel，不用改算子就能吃到硬件红利。但别指望砍掉四分之一的层就能换来四分之一的速度提升：embedding、输出头、kernel 调度和卡间通信这些固定开销全还在。算一笔简单的账：假设固定开销 2 ms、每层 0.1 ms，32 层一共 5.2 ms；砍到 24 层降到 4.4 ms，KV cache 确实实打实省了 25%，但端到端加速只有约 1.18 倍（耗时少 15.4%）。</p>
+<p>最后，如果换了非标准残差架构，测量口径也要跟着改。<a href="/posts/hyper-connections/">HC</a> 和 <a href="/posts/manifold-hyper-connections/">mHC</a> 维护多路并行残差流，<a href="/posts/attention-residuals/">AttnRes</a> 显式聚合更早层的历史，你可以测各分支实际读入的聚合表示，也可以把多路状态展平来测，但两者测的不是同一个对象，命名和配套的累加参考基线都要分开；像 <a href="/posts/iquest-q1/">IQuest-Q1 的 Stable SplitNorm</a> 在 attention 前对残差基底做了额外归一化，统计时也应该把归一化前后的状态分开记录。</p>
 <h2 id="exercises">8. 受控实验与习题</h2>
-<p><a href="./lab.py">下载 NumPy 实验</a>，在 CPU 上构造严格正交的更新，计算完整 CKA 矩阵，检查有效深度闭式解、全局中心化与读出干预。</p><pre><code>python -m pip install numpy
-python lab.py</code></pre><p>正常输出包含各组 PASS：6 层正交更新的有效深度约为 1.714286；小特征算例删除更新后，损失增加约 0.566219 nats。运行 <code>python lab.py --gamma 4</code>，预测累计表示的相似度如何变化；再运行 <code>python lab.py --gamma 0 --correlation 0.5</code>，分别观察累计状态和单层更新的有效深度。实验把这两个对象分开，以便逐项解释变化。</p>
-<div class="article-exercise"><h3>练习 1：0.9999 的相似度够不够？</h3><p>输入 \(h=(10,0)\)，更新 \(\delta=(0,0.1)\)，二分类正类读出 \(w=(0,20)\)，负类 logit 为 0，目标为正类。求余弦相似度、BI、完整与删除更新后的损失。</p><details><summary>展开解答</summary><p>余弦相似度为 \(10/\sqrt{100.01}\approx0.999950\)，所以 BI 约为 0.000050。完整模型的正类 logit 为 2，概率 \(\sigma(2)\approx0.880797\)，交叉熵为 \(\log(1+e^{-2})\approx0.126928\)。删除后 logit 为 0，损失为 \(\log2\approx0.693147\)，增加约 0.566219 nats。候选层的低 BI 与读出上的显著作用可以同时出现。</p></details></div>
-<div class="article-exercise"><h3>练习 2：每层都有独立更新，有效深度是多少？</h3><p>采用正文中中心化的更新，满足 \(U_l^{\mathsf T}U_l=I\) 且不同层 \(U_i^{\mathsf T}U_j=0\)，初态为零。分别计算 6 层与 24 层累计状态的 \(D_{\mathrm{eff}}\) 和 \(D_{\mathrm{eff}}/L\)。若直接对更新矩阵本身测量，结果如何？</p><details><summary>展开解答</summary><p>累计状态的结果为 \(2L/(L+1)\)，因此 6 层得到 \(12/7\approx1.714286\)，比例为 \(2/7\approx0.285714\)；24 层得到 \(48/25=1.92\)，比例为 \(2/25=0.08\)。更新之间的 CKA 为零，直接测更新集合则分别得到 6 和 24。差异来自累计状态共享历史成分，剪掉其中任一更新的任务影响需要由读出和后续计算确定。</p></details></div>
-<div class="article-exercise"><h3>练习 3：预测一致与分布接近</h3><p>最终分布 \(p_L=(0.9,0.1)\)，中间分布 \(p_l=(0.6,0.4)\)。计算 \(\operatorname{KL}(p_L\|p_l)\)。若停止条件是 KL 小于 0.05，这一层是否退出？如果检查 top-1 呢？</p><details><summary>展开解答</summary>$$\operatorname{KL}=0.9\log\frac{0.9}{0.6}+0.1\log\frac{0.1}{0.4}\approx0.226289\ \mathrm{nats}.$$<p>它超过 0.05，按这个规则继续计算。两个分布的第一类都是 top-1，所以只要求 top-1 一致的规则会通过。部署时最终分布还没有算出，因而需要另外训练或标定可在线获得的停止信号，再用这样的离线指标检验它。</p></details></div>
-<div class="article-exercise"><h3>练习 4：剪掉四分之一，实际节省多少？</h3><p>模型从 32 层剪到 24 层，各层 KV 规格相同。假设固定开销 2 ms、每层执行 0.1 ms，计算 KV 容量比例和端到端加速。为了判断层选择有效，还要安排哪些质量对照？</p><details><summary>展开解答</summary><p>只计这些层的 KV，容量为原来的 \(24/32=75\%\)。时间由 5.2 ms 降到 4.4 ms，加速为 \(5.2/4.4\approx1.182\) 倍，时间减少约 15.4%。用同一校准集选层，在独立评估集比较完整模型、所选剪层和随机剪层；若加入修复训练，为各组固定追加 token 数与优化配置，并报告修复前后的结果。重新建立各自缓存，分别检查 prefill 与 decode 等价，再测同一负载下的真实延迟。</p></details></div>
+<p><a href="./lab.py">下载 NumPy 实验</a>，在 CPU 上直接跑一遍上面的数学构造：生成严格正交的更新、算完整 CKA 矩阵，顺便验算 \(D_{\mathrm{eff}}\) 的闭式解、分批全局中心化，以及二维小特征算例的读出干预。</p><pre><code>python -m pip install numpy
+python lab.py</code></pre><p>跑通后每项检查都会打印 PASS：6 层正交更新的累计 \(D_{\mathrm{eff}}\) 约为 1.714286，二维算例删掉更新后损失增加约 0.566219 nats。接着可以试试 <code>python lab.py --gamma 4</code> 和 <code>python lab.py --gamma 0 --correlation 0.5</code>，先心算猜一下结果再跑，看看拉高初态携带量 \(\gamma\) 和更新相关度 \(c\) 时，累计状态和单层更新各自的 \(D_{\mathrm{eff}}\) 谁掉得更厉害。</p>
+<div class="article-exercise"><h3>练习 1：0.9999 的相似度够不够？</h3><p>输入 \(h=(10,0)\)，更新 \(\delta=(0,0.1)\)，二分类正类读出 \(w=(0,20)\)，负类 logit 为 0，目标为正类。求余弦相似度、BI、完整与删除更新后的损失。</p><details><summary>展开解答</summary><p>余弦相似度为 \(10/\sqrt{100.01}\approx0.999950\)，所以 BI 只有约 0.000050。完整模型的正类 logit 为 2，概率 \(\sigma(2)\approx0.880797\)，交叉熵为 \(\log(1+e^{-2})\approx0.126928\)；删掉更新后 logit 跌回 0，损失升到 \(\log2\approx0.693147\)，暴涨约 0.566219 nats。BI 几乎为零，并不妨碍这一层左右最终输出。</p></details></div>
+<div class="article-exercise"><h3>练习 2：每层都有独立更新，有效深度是多少？</h3><p>采用正文中中心化的更新，满足 \(U_l^{\mathsf T}U_l=I\) 且不同层 \(U_i^{\mathsf T}U_j=0\)，初态为零。分别计算 6 层与 24 层累计状态的 \(D_{\mathrm{eff}}\) 和 \(D_{\mathrm{eff}}/L\)。若直接对更新矩阵本身测量，结果如何？</p><details><summary>展开解答</summary><p>代入闭式解 \(2L/(L+1)\)：6 层得到 \(12/7\approx1.714286\)，占比 \(2/7\approx0.285714\)；24 层得到 \(48/25=1.92\)，占比只剩 \(2/25=0.08\)。可如果直接测单层更新矩阵本身，两两 CKA 全为 0，结果稳稳是 6 和 24。落差纯粹来自累计状态共享了历史前缀；真要判断删掉哪一层伤多少效果，还得看读出头和后续层怎么用它。</p></details></div>
+<div class="article-exercise"><h3>练习 3：预测一致与分布接近</h3><p>最终分布 \(p_L=(0.9,0.1)\)，中间分布 \(p_l=(0.6,0.4)\)。计算 \(\operatorname{KL}(p_L\|p_l)\)。若停止条件是 KL 小于 0.05，这一层是否退出？如果检查 top-1 呢？</p><details><summary>展开解答</summary>$$\operatorname{KL}=0.9\log\frac{0.9}{0.6}+0.1\log\frac{0.1}{0.4}\approx0.226289\ \mathrm{nats}.$$<p>大于 0.05，按 KL 规则必须继续往下算；但两个分布的 top-1 都是第一类，只看 top-1 一致的话这里就会退出。顺便留意：线上推理时还没算到最后一层，手里并没有 \(p_L\)，真正部署得用置信度、熵或专门训出来的门控当在线停止信号，再拿这里的离线指标去校准它。</p></details></div>
+<div class="article-exercise"><h3>练习 4：剪掉四分之一，实际节省多少？</h3><p>模型从 32 层剪到 24 层，各层 KV 规格相同。假设固定开销 2 ms、每层执行 0.1 ms，计算 KV 容量比例和端到端加速。为了判断层选择有效，还要安排哪些质量对照？</p><details><summary>展开解答</summary><p>KV 容量实打实降到原来的 \(24/32=75\%\)；单步耗时从 5.2 ms 降到 4.4 ms，加速约 \(5.2/4.4\approx1.182\) 倍（省时约 15.4%）。验证层选择有没有用，要拿同一校准集选层，在独立测试集上把完整模型、所选剪层和随机剪层放在一起比；如果做了修复训练，各组按相同的续训 token 数（或同等训练 FLOPs）配齐对照，把修复前后的分数都列出来。最后务必用剪层配置重建 KV cache，验完 prefill 与逐 token 解码等价后再测同负载下的真实延迟。</p></details></div>
 <h2 id="references">参考与延伸阅读</h2><ol><li><a href="https://arxiv.org/abs/2403.03853">ShortGPT: Layers in Large Language Models are More Redundant Than You Expect</a>：Block Influence 与基于校准数据的层排序。</li><li><a href="https://arxiv.org/abs/2403.17887">The Unreasonable Ineffectiveness of the Deeper Layers</a>：连续区间的角距离选择、删层与修复训练。</li><li><a href="https://arxiv.org/abs/2404.16710">LayerSkip: Enabling Early Exit Inference and Self-Speculative Decoding</a>：共享读出、训练配方和自投机；<a href="https://github.com/facebookresearch/LayerSkip#sweep">官方参数扫描</a>与<a href="https://github.com/facebookresearch/LayerSkip#correctness">正确性检查</a>说明了退出层、草稿长度和采样条件的关系。</li><li><a href="https://arxiv.org/abs/2512.14064">What Affects the Effective Depth of Large Language Models?</a>：残差方向、logit lens 与层干预的多种操作定义。</li><li><a href="https://arxiv.org/abs/2609.31098">The Residual Stream’s Effective Depth</a>（2026）：完整层间 CKA 聚合、独立更新参考值和匹配的残差累加对照。</li></ol>
 </article><nav class="series-pager" data-series="hyperconnections"></nav></main><footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
-<script type="application/json" id="math-definitions">{"global": {"bi": {"label": "BI_l：Block Influence", "description": "在校准样本位置上，1 减去该 block 输入输出的平均余弦相似度；用来筛选剪层候选。"}, "cka": {"label": "CKA：中心化核对齐", "description": "用同一组样本位置、列中心化后的两个表示矩阵计算的相似度，比较它们的样本结构。"}, "effective": {"label": "D_eff：累计状态的几何有效深度", "description": "把 L 层的 CKA 按层间距离做完整加权聚合，范围为 1 到 L；数值含义需要残差累加参考构造。"}, "ablation": {"label": "ΔL(S)：删除层集合 S 后的损失变化", "description": "在同一独立评价集上，删层模型平均负对数似然减去完整模型的值，单位 nats/token。"}}}</script><script src="/assets/article-steps.js?v=1c7283b439be"></script><script src="./figures.js"></script><script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+<script type="application/json" id="math-definitions">{"global": {"bi": {"label": "BI_l：Block Influence", "description": "在校准样本位置上，1 减去该 block 输入输出的平均余弦相似度；用来筛选剪层候选。"}, "cka": {"label": "CKA：中心化核对齐", "description": "用同一组样本位置、列中心化后的两个表示矩阵计算的相似度，比较它们的样本结构。"}, "effective": {"label": "D_eff：累计状态的几何有效深度", "description": "把 L 层的 CKA 按层间距离做完整加权聚合，范围为 1 到 L；数值含义需要残差累加参考构造。"}, "ablation": {"label": "ΔL(S)：删除层集合 S 后的损失变化", "description": "在同一独立评价集上，删层模型平均负对数似然减去完整模型的值，单位 nats/token。"}}}</script><script src="/assets/article-steps.js?v=1c7283b439be"></script><script src="./figures.js"></script><script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

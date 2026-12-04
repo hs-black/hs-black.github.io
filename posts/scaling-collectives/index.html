@@ -65,21 +65,25 @@
  @media(max-width:650px){.ring-wrap{grid-template-columns:minmax(0,1fr)}#ring-svg{max-width:280px;margin:auto}.shard-vis{gap:12px}.dev .g{grid-template-columns:repeat(4,22px);grid-template-rows:repeat(4,22px)}.dev{font-size:12px}.stat-row{grid-template-columns:repeat(3,minmax(0,1fr))}.stat .v{font-size:14px}.widget [style*="font-size: 22px"]{font-size:16px!important}}
  </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
-<main class="wrap"><header class="post-header"><h1>集合通信与分片矩阵乘法</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-19">2026-10-19</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="scaling"></nav><article class="prose"><p>四张 GPU 各自算出一份张量之后，下一步可能是把不同通道拼起来，也可能是把同一输出的四份贡献相加。两种操作的 shape 有时看起来很像，数学含义却直接决定结果是否正确，以及网络需要搬多少数据。</p>
-<p>理解集合通信，可以从“每个 rank 持有什么、操作后需要什么”开始。再把张量分片方式写进矩阵乘法，就能推导通信发生在哪里，并为一个并行方案估算时间和显存。</p>
+<main class="wrap"><header class="post-header"><h1>集合通信与分片矩阵乘法</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-19">2026-10-19</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="scaling"></nav><article class="prose"><p>四张 GPU 各自算出一份张量，下一步常见只有两件事：要么把它们沿某个维度<strong>拼起来</strong>，要么把对应位置上的四份贡献<strong>加起来</strong>。光看每张卡的本地 shape，两种操作有时长得一模一样，但通信原语一旦选错，算出来的数就全错了，网络搬运的字节数也可能差出一倍。</p>
+<p>搞懂分布式通信不用死记一堆 API 名字，抓住两件事就够了：一是把每个 collective 还原成“通信前每张卡手里有什么、通信后要拿到什么”，顺手把字节账和延迟算清楚；二是把分片下标直接写进矩阵乘法里——只要看收缩维有没有被切开，就能一眼推出哪里必须通信、该选哪条原语，以及这一步到底花多少时间。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#semantics">1. 用输入和输出定义一次 collective</a></li><li><a href="#ring">2. Ring all-reduce 的字节数从哪里来</a></li><li><a href="#cost">3. 小消息看启动，大消息看可用带宽</a></li><li><a href="#measure">4. 读懂 algbw、busbw 和真实链路</a></li><li><a href="#mesh">5. 用 mesh 下标记录分片归属</a></li><li><a href="#matmul">6. 沿求和维切分，就产生部分和</a></li><li><a href="#adjoint">7. 反向传播和重叠也是布局问题</a></li><li><a href="#practice">8. 从字节账本到布局选择</a></li></ol></nav>
 <h2 id="semantics">1. 用输入和输出定义一次 collective</h2>
-<p>一个 process group 包含 \(\htmlData{symbol=ranks}{N}\) 个 rank。每个 rank 按同一组约定参加集合操作。Broadcast 由一个 root 提供数据，结束后各 rank 持有相同副本；reduce 把各 rank 的对应元素组合起来，将结果交给 root；all-reduce 则让所有 rank 得到归约结果。</p>
-<p>Gather 收集不同位置的数据，按 rank 顺序组合；all-gather 让每个 rank 都拿到完整组合。Reduce-scatter 先对完整逻辑张量归约，再把结果分片交给各 rank。因此它能直接产出下一层需要的分片布局，省去先复制完整结果、再本地切开的步骤。</p>
-<div class="table-wrap"><table><thead><tr><th>操作</th><th>rank r 的输入</th><th>rank r 的输出</th></tr></thead><tbody><tr><td>AllReduce SUM</td><td>\(x_r\)，同形状的部分和</td><td>\(\sum_j x_j\)</td></tr><tr><td>AllGather</td><td>完整张量的第 r 个分片</td><td>按 rank 顺序排列的所有分片</td></tr><tr><td>ReduceScatter SUM</td><td>完整形状的部分和</td><td>总和的第 r 个分片</td></tr><tr><td>AllToAll</td><td>按目的 rank 分成 N 份</td><td>所有来源发给 r 的那一份</td></tr></tbody></table></div>
-<p>All-to-all 相当于交换“数据在哪个设备上”的轴。例如 MoE 中按专家目的地打包 token，接收侧按来源接收后运行专家。变长版本中，每对发送和接收的 split size 要相互匹配。Barrier 表示这个 group 的参与者都到达同步点，适合明确阶段边界；频繁插入会切断本来可以重叠的计算和通信。</p>
+<p>集合通信总是在一个 <strong>process group</strong> 里发生：里面有 \(\htmlData{symbol=ranks}{N}\) 个参与方（叫作 rank），大家按同一套输入输出约定协同搬数据。最基础的一组围绕“分发”和“归约”展开：<strong>Broadcast</strong> 把一个 root 手里的数据原样复制给所有人；<strong>Reduce</strong> 反过来，把各 rank 对应位置的元素做归约（最常见是求和），只把结果交给 root；如果每张卡都要拿到这份总结果，那就是 <strong>AllReduce</strong>。</p>
+<p>另一组操作管的是“拼接”和“切分”。<strong>Gather</strong> 把各 rank 手里不同位置的分片按 rank 顺序收齐到 root，<strong>AllGather</strong> 则让每张卡都拿到拼好的完整张量。初学者最容易绕晕的是 <strong>ReduceScatter</strong>：逻辑上相当于先把各卡的完整张量相加，再把总和切开、每人只领属于自己的那一片。这在并行训练里非常顺手——只要下一层本来就吃分片输入，直接用 ReduceScatter 一步到位，就省掉了先 AllReduce 出完整副本再各自切开的冤枉路，通信量直接砍半。</p>
+<div class="table-wrap"><table><thead><tr><th>操作</th><th>rank \(r\) 的输入</th><th>rank \(r\) 的输出</th></tr></thead><tbody><tr><td>AllReduce SUM</td><td>\(x_r\)，同形状的部分和</td><td>\(\sum_j x_j\)</td></tr><tr><td>AllGather</td><td>完整张量的第 \(r\) 个分片</td><td>按 rank 顺序拼好的所有分片</td></tr><tr><td>ReduceScatter SUM</td><td>完整形状的部分和</td><td>总和的第 \(r\) 个分片</td></tr><tr><td>AllToAll</td><td>按目的 rank 分成的 \(N\) 份</td><td>所有来源发给 \(r\) 的那一份</td></tr></tbody></table></div>
+<p>表里最后一项 <strong>AllToAll</strong> 本质上是一次跨设备的转置：通信前数据按“我要发给谁”分好块，通信后每张卡拿到的是“所有卡发给我的块”。MoE 训练里最常用——路由决定每个 token 该去哪个专家后，先用 AllToAll 把 token 送到对应设备，专家算完再用一次 AllToAll 送回原位；用变长版本时，每对收发双方的分片长度（split size）必须严丝合缝。至于 <strong>Barrier</strong>，它不搬数据，只等组里所有 rank 都走到这一行才放行；拿来对齐调试或测速边界很省心，但训练热路径里随手插一个，就会把本来能藏在计算后面的通信硬生生截断。</p>
 <h2 id="ring">2. Ring all-reduce 的字节数从哪里来</h2>
-<p>设每个 rank 都持有 \(\htmlData{symbol=volume}{V}\) 字节输入，需要对相同位置做求和。Ring 把输入划成 \(N\) 块，每块 \(V/N\) 字节。第一个阶段沿环转发并累加：每一轮，各 rank 发送一块、接收邻居的一块，并加入自己的贡献。经过 \(N-1\) 轮，每个 rank 拥有一个块的完整和。</p>
-<p>第二阶段从这些完整块出发，再走 \(N-1\) 轮，把它们散布到全部 rank。这个阶段只传播已经完成的结果。因此每卡总发送量为</p>
-$$V_{send}=2(N-1)\frac{V}{N}.$$
-<p>四卡、每卡 8 MiB 输入时，每轮发送 2 MiB，共六轮，每卡发送 12 MiB。所有 rank 同时工作；沿同一有向链路的连续轮次才会相互等待。</p>
-<p>若所有 rank 先把完整输入送到 root，再由 root 广播总和，root 分别要接收和发送 \( (N-1)V \) 字节。Ring 把这些搬运分散到参与设备，让所有链路在每轮同时工作。</p>
-<figure class="article-figure" id="ring-demo"><h3>每个块怎样积累全部贡献</h3><p>表格的行表示 rank，列表示逻辑块。格内分数是已累计的 rank 数/总 rank 数，橙色表示该块已经得到完整和。实线框标记下一轮发送块，虚线框标记接收块。</p><div class="widget" data-interactive>
+<p>假设每张卡手里都有一份 \(\htmlData{symbol=volume}{V}\) 字节的张量，需要把对应位置相加并让所有卡都拿到总和。最朴素的做法是挑一张 root，让其余 \(N-1\) 张卡把完整张量都发给它，求和后再广播回去——问题在于 root 独自要收 \((N-1)V\)、再发 \((N-1)V\)，卡数一多，root 的网卡立刻成了死瓶颈。</p>
+<p><strong>Ring AllReduce</strong> 的巧妙之处在于把所有卡串成一圈，再把张量切碎成 \(N\) 块（每块 \(V/N\) 字节），让全部 \(N\) 条链路每一轮都同时开火。整个过程拆成对称的两半：</p>
+<ol>
+<li><strong>第一阶段（ReduceScatter）</strong>：跑 \(N-1\) 轮。每一轮，每张卡把手头的一块发给下游邻居，同时收下上游发来的一块，叠加到自己对应的本地块上。\(N-1\) 轮之后，每张卡手里正好攒出了一整块的完整总和。</li>
+<li><strong>第二阶段（AllGather）</strong>：再跑 \(N-1\) 轮。这次不再做加法，直接把各自攒好的完整块沿环传下去、覆盖保存。再走完 \(N-1\) 轮，每张卡都凑齐了全部 \(N\) 块的完整结果。</li>
+</ol>
+<p>两阶段合起来一共 \(2(N-1)\) 轮，每轮每卡只发 \(V/N\) 字节，所以每张卡的总发送量是</p>
+$$V_{\text{send}} = 2(N-1)\frac{V}{N}.$$
+<p>拿 4 卡、每卡 8 MiB 输入来验算：每块 2 MiB，跑 6 轮，每卡总共发出 12 MiB。更有意思的是当 \(N\) 变大时——系数 \(2(N-1)/N\) 始终被死死压在 \(2\) 以内。也就是说，无论集群扩到多少张卡，只要链路宽度够，Ring AllReduce 在每张卡上搬运的字节数几乎不随 \(N\) 膨胀。</p>
+<figure class="article-figure" id="ring-demo"><h3>每个块怎样积累全部贡献</h3><p>每一行是一张 GPU，每一列是一个逻辑块。格子里的分数代表当前累计了多少张卡的贡献，凑齐后变成橙色；实线框标记下一轮要发出去的块，虚线框标记即将收进来的块。</p><div class="widget" data-interactive>
         <div class="ctl-row">
           <label>N = <input type="range" id="ring-n" min="2" max="8" step="1" value="4" style="width: 200px"> <output id="ring-n-out">4</output></label>
           <button class="btn" id="ring-prev">◀ 上一步</button>
@@ -101,23 +105,32 @@ $$V_{send}=2(N-1)\frac{V}{N}.$$
         </div>
       </div>
       </figure>
-<p>All-gather 与 reduce-scatter 各自只做一半过程，发送量为 \((N-1)V/N\)。这里对 all-gather 的 \(V\) 使用最终完整输出大小，对 reduce-scatter 使用每卡完整输入大小；这与输入/输出分片大小相差一个 \(N\)，调用 API 时要逐项核对。</p>
+<p>顺着这个拆解也能一眼看出：单独跑一次 <strong>ReduceScatter</strong> 或 <strong>AllGather</strong>，各自只走一半流程，每卡发送量都是 \(\frac{N-1}{N}V\)。算账时只需要注意 \(V\) 的口径别搞混——对 AllReduce 和 ReduceScatter，\(V\) 是每卡完整输入的大小；对 AllGather，\(V\) 指的是拼齐后的完整输出大小（每卡输入只有 \(V/N\)）。口径差一个因子 \(N\)，写估算脚本时很容易算偏一个量级。</p>
 <h2 id="cost">3. 小消息看启动，大消息看可用带宽</h2>
-<p>把一轮通信的启动成本记作 \(\htmlData{symbol=latency}{\alpha}\) 秒，有效单向带宽记作 \(\htmlData{symbol=bandwidth}{\beta}\) B/s。Ring all-reduce 的模型为</p>
-$$T_{AR}\approx2(N-1)\alpha+\frac{2(N-1)V}{N\beta}.$$
-<p>前一项随轮次数增加；后一项由发送字节数除以带宽得到。取 8 个 rank、\(V=16\) MiB、\(\alpha=2\) μs、\(\beta=50\) GB/s，得到启动 28 μs，传输约 587.2 μs，总计约 615.2 μs。如果输入缩到 16 KiB，启动仍是 28 μs，传输只剩约 0.57 μs。</p>
-<figure class="article-figure" id="collective-cost"><h3>延迟项和带宽项的交叉点</h3><div class="controls"><label>每卡输入 2 的幂（B）<input type="range" id="cc-size" min="10" max="28" value="24"><output id="cc-sizeo"></output></label><label>Rank 数 <select id="cc-n"><option>2</option><option>4</option><option selected>8</option><option>16</option></select></label><label>有效带宽 <select id="cc-bw"><option value="50" selected>50 GB/s</option><option value="100">100 GB/s</option><option value="450">450 GB/s</option></select></label></div><div class="readout-grid"><div>启动时间<b id="cc-start"></b></div><div>传输时间<b id="cc-data"></b></div><div>估计总时间<b id="cc-total"></b></div><div>每卡发送量<b id="cc-send"></b></div></div><p>每轮启动延迟固定为 2 μs；输入按 MiB 换算，带宽采用十进制 GB/s。</p></figure>
-<p>令两项相等，得到交叉消息大小 \(V_*=N\alpha\beta\)。增加 rank 会把交叉点推高，小张量更容易受启动延迟限制。Tree 等算法通过改变轮次和数据路径改善某些消息范围；实际库会根据拓扑、消息规模和协议选择算法。测量时覆盖应用真正使用的尺寸，才能知道模型每层的通信处在曲线哪里。</p>
-<p>双向环可以同时使用两个方向，交换网络则允许多个设备对并发交换。可用吞吐最终受每卡注入带宽、共享节点出口和路径争用约束。常见的“节点内 TP、节点间 PP 或 DP”正是在把频繁小通信留在低延迟互联域。对一组 PCIe GPU，应先测目标 collective 的尺寸曲线，再决定 TP 增加的计算收益是否足够。</p>
+<p>有了字节账，就能用经典的 \(\alpha\text{-}\beta\) 模型把时间估出来：每走一轮通信，有固定的启动延迟 \(\htmlData{symbol=latency}{\alpha}\) 秒（内核发起、协议握手与链路传播），实际传输速度看有效单向带宽 \(\htmlData{symbol=bandwidth}{\beta}\)（B/s）。Ring AllReduce 跑 \(2(N-1)\) 轮，耗时近似为两项之和：</p>
+$$T_{\text{AR}} \approx 2(N-1)\alpha + \frac{2(N-1)V}{N\beta}.$$
+<p>代两组数感受一下量级。8 卡机内通信，取 \(\alpha=2\,\mu\text{s}\)、\(\beta=50\text{ GB/s}\)：当张量有 \(V=16\text{ MiB}\) 时，启动项只占 \(28\,\mu\text{s}\)，传输项要 \(587.2\,\mu\text{s}\)，总耗时约 \(615.2\,\mu\text{s}\)——几乎全在吃带宽。可一旦把消息缩到 \(16\text{ KiB}\)，传输只要 \(0.57\,\mu\text{s}\)，启动延迟却一分不少仍是 \(28\,\mu\text{s}\)，时间全耗在“发车”上了。</p>
+<figure class="article-figure" id="collective-cost"><h3>延迟项和带宽项的交叉点</h3><div class="controls"><label>每卡输入 2 的幂（B）<input type="range" id="cc-size" min="10" max="28" value="24"><output id="cc-sizeo"></output></label><label>Rank 数 <select id="cc-n"><option>2</option><option>4</option><option selected>8</option><option>16</option></select></label><label>有效带宽 <select id="cc-bw"><option value="50" selected>50 GB/s</option><option value="100">100 GB/s</option><option value="450">450 GB/s</option></select></label></div><div class="readout-grid"><div>启动时间<b id="cc-start"></b></div><div>传输时间<b id="cc-data"></b></div><div>估计总时间<b id="cc-total"></b></div><div>每卡发送量<b id="cc-send"></b></div></div><p>默认每轮启动延迟 2 μs；消息大小按二进制 KiB / MiB 计算，带宽按十进制 GB/s 计算。</p></figure>
+<p>令启动项和传输项相等，两边约掉 \(2(N-1)\)，立刻得到拐点消息大小：</p>
+$$V_* = N\alpha\beta.$$
+<p>这个式子很直白：参与的卡越多、链路越快，拐点 \(V_*\) 就被推得越高，小张量也就越容易撞上延迟墙。也正因为 Ring 的轮数随 \(N\) 线性增长，当规模上去、消息又偏小时，NCCL 这类通信库会自动切到 Tree（把轮数压到 \(O(\log N)\)）或改用更轻量的传输协议。</p>
+<p>真实集群的物理拓扑比单向环丰富得多——双向环可以反方向同时发，NVSwitch 这样的交换网络允许多对 GPU 并发交换，但吞吐上限依然绕不开单卡注入带宽、节点网卡出口和路径争用。大模型训练里常说的<strong>“机内张量并行（TP），机间流水线（PP）或数据并行（DP）”</strong>，背后的账就在这里：TP 每层都要跑高频、偏小的归约，必须留在机内低延迟互联域里；一旦跨出节点走网络，哪怕大包带宽够看，逐层累加的启动延迟也会把吞吐拖垮。</p>
 <h2 id="measure">4. 读懂 algbw、busbw 和真实链路</h2>
-<p><code>nccl-tests</code> 的 <code>algbw</code> 按逻辑数据大小除以时间计算。All-reduce 的 <code>busbw</code> 进一步乘以 \(2(N-1)/N\)，对应归一化后的通信带宽。8 卡情况下系数是 1.75；若 algbw=100 GB/s，busbw=175 GB/s。</p>
-<p>比较硬件规格时，把方向和范围统一：GB/s 与 Gb/s 相差八倍，双向汇总与单向发送也有区别，节点所有 NIC 的总带宽还要由参与 GPU 共享。使用同样的 rank 到 GPU/NIC 映射运行尺寸扫描，既保存小消息耗时，也保存大消息带宽和正确性结果。</p>
+<p>跑完 <code>nccl-tests</code>，结果表里最容易看花眼的是 <code>algbw</code>（算法带宽）和 <code>busbw</code>（总线带宽）两列。<code>algbw</code> 算得最直接，就是张量逻辑大小除以耗时；而 AllReduce 实际每卡发了 \(\frac{2(N-1)}{N}V\) 字节，所以 <code>busbw</code> 在 <code>algbw</code> 上再乘回这个系数：</p>
+$$\text{algbw} = \frac{V}{T}, \qquad \text{busbw} = \frac{2(N-1)}{N}\cdot \text{algbw}.$$
+<p>乘完之后，<code>busbw</code> 才对应<strong>每张卡实际压在物理链路上的单向流量</strong>，可以直接拿去和 NVLink 或网卡规格对表。8 卡时系数是 \(2 \times 7 / 8 = 1.75\)，测出 <code>algbw = 100 GB/s</code>，对应的 <code>busbw</code> 就是 <code>175 GB/s</code>。</p>
+<p>和硬件手册对表时，最容易踩的坑是口径没统一：网络规格爱写 <strong>Gb/s</strong>（比特），算账用的是 <strong>GB/s</strong>（字节），一字之差就是 8 倍；NVLink 宣传口径常给<strong>双向汇总</strong>，而上面的公式对应的是<strong>单向发送</strong>；跨机还要看整台机器的 NIC 总带宽被多少张 GPU 平分。动手摸底时，用和线上一致的 rank 到 GPU/NIC 映射，直接把消息尺寸扫一遍：</p>
 <pre><code>./build/all_reduce_perf -b 8K -e 64M -f 2 -g 4</code></pre>
-<p>对延迟敏感的 TP decode，重点查看每层激活大小附近的结果。若只测试最大的消息，峰值带宽可能很好，而 8 KiB 的归约仍占据明显的逐 token 关键路径。对带宽敏感的训练梯度或长 prefill，则要看多个并发 communicator 共享链路后的表现。</p>
+<p>扫出来的数据要对着自己的负载看。推理里的 TP decode 极度吃延迟，每层归约的激活往往只有几 KiB 到几十 KiB——64 MiB 跑满峰值带宽救不了它，卡在逐 token 关键路径上的是 8 KiB 那一行的微秒数。反过来，训练里的梯度同步或长序列 prefill 吃的是大消息带宽，单看一个 communicator 还不够，还得看多个通信流并发抢同一条链路时有效带宽掉多少。</p>
 <h2 id="mesh">5. 用 mesh 下标记录分片归属</h2>
-<p>Device mesh 给设备排列逻辑坐标。2×2 mesh 有 X、Y 两条轴；沿 X 做集合通信时，Y 坐标保持固定。记 \(A[I_X,J]\) 为 A 的行维 I 沿 X 切分，列维 J 完整；\(A[I_X,J_Y]\) 则让两维分别沿两条轴切分。</p>
-<p>若 A 的全局 shape 为 \([8192,4096]\)，mesh 是 X=2、Y=2，采用 \(A[I_X,J_Y]\)，每卡 shape 就是 \([4096,2048]\)。采用 \(A[I_X,J]\) 时，每卡是 \([4096,4096]\)，Y 轴上形成两个相同分片的副本。这个记号同时告诉我们存储量、重复度和可用的通信组。</p>
-<figure class="article-figure" id="sharding-demo"><h3>在 2×2 mesh 上分配一张矩阵</h3><p>每卡的小方格保留全局矩阵位置，行对应 I、列对应 J；紫色区域是该卡持有的块。设备号为 2x+y。</p><div class="widget" data-interactive>
+<p>光会算单个 collective 的账还不够，一进真实模型，张量往往沿着不同维度切在不同卡上。为了不靠脑子硬记“哪张卡拿着哪一块”，最省事的做法是引入 <strong>device mesh</strong>——把参与计算的 GPU 排成一个多维逻辑网格。比如 4 张卡排成 \(2\times 2\) 的网格，就有 \(X\)、\(Y\) 两条轴；之后说“沿 \(X\) 做集合通信”，意思就是固定 \(Y\) 坐标，在同一列设备组成的 subgroup 里通信。</p>
+<p>有了网格轴名，分片方式直接写成下标就行：\(A[I_X, J]\) 表示矩阵 \(A\) 的行维 \(I\) 沿 \(X\) 切分、列维 \(J\) 在每张卡上完整保留；\(A[I_X, J_Y]\) 则是行沿 \(X\) 切、列沿 \(Y\) 切。拿一个全局形状 \([8192, 4096]\) 的矩阵放进 \(X=2, Y=2\) 的 mesh 里：</p>
+<ul>
+<li>写成 \(A[I_X, J_Y]\) 时，每卡只存 \([4096, 2048]\)，整张矩阵在集群里正好 1 份，没有冗余；</li>
+<li>写成 \(A[I_X, J]\) 时，每卡存 \([4096, 4096]\)——因为下标里没出现 \(Y\)，沿 \(Y\) 轴的两张卡就天然各持有一份相同的副本。</li>
+</ul>
+<p>这套记号的好处在于，单看表达式本身，每卡占多少显存、哪条轴上有副本、通信该在哪个组里做，全都一目了然。</p>
+<figure class="article-figure" id="sharding-demo"><h3>在 2×2 mesh 上分配一张矩阵</h3><p>每个小网格都对应同一张全局矩阵（行是 I、列是 J），紫色区域表示这张卡持有的分片，设备编号为 2x+y。</p><div class="widget" data-interactive>
         <div class="w-grid" style="grid-template-columns: 1fr 1.1fr">
           <div style="display: grid; gap: 14px; align-content: start">
             <div>维度 I 沿：<span class="seg" id="sh-i"><button data-v="" aria-pressed="true">不切</button><button data-v="X">X</button><button data-v="Y">Y</button><button data-v="XY">XY</button></span></div>
@@ -129,13 +142,18 @@ $$T_{AR}\approx2(N-1)\alpha+\frac{2(N-1)V}{N\beta}.$$
         </div>
       </div>
       </figure>
-<p>在这里的矩形分片模型中，一张数组内一个 mesh 轴只承担一个维度的切分。如果同时把 I、J 都沿同一个轴标为分片，只有对角块落到设备上，会缺少其余块；可用独立 mesh 轴，或先恢复某一维的完整数据。</p>
+<p>这里有一条硬约束，在上面点一下就能撞见：<strong>同一张张量里，一个 mesh 轴最多只能用一次。</strong>试着把 \(I\) 和 \(J\) 同时沿 \(X\) 切开，你会发现 0 号卡只拿到左上角、1 号卡只拿到右下角，其余非对角块直接没地方落脚。所以想做二维分片，两个维度必须用不同的 mesh 轴（例如 \(I_X, J_Y\)），否则只能先把其中一维恢复完整。</p>
 <h2 id="matmul">6. 沿求和维切分，就产生部分和</h2>
-<p>矩阵乘法 \(C_{ik}=\sum_j A_{ij}B_{jk}\) 中，J 是收缩维；I、K 是输出维。分片后的每卡计算是否已经完整，取决于它是否拥有当前输出位置所需的全部 J 项。</p>
-<p>若 \(A[I_X,J]\) 与 \(B[J,K_Y]\) 相乘，各卡拥有完整 J，于是直接算出 \(C[I_X,K_Y]\)。若只有 A 的 J 被切、B 的 J 完整，可以先 all-gather A，或在本地把 B 切成匹配的 J 片段，计算部分和后归约输出。两条路线要比较输入与输出字节数。</p>
-<p>若两个输入的 J 都沿 X 切分，\(A[I,J_X]B[J_X,K]\) 在每卡计算的是 \(C^{(r)}_{ik}=\sum_{j\in J_r}A_{ij}B_{jk}\)。所有 X rank 的结果相加才覆盖完整 J。这时下一层需要复制输出就用 all-reduce，需要沿某个输出维分片就用 reduce-scatter。</p>
-<p>还有一种容易遗漏的布局：\(A[I_X,J]\) 和 \(B[J,K_X]\)。同一个 rank 只算到 \((I_r,K_r)\) 对角区域，完整输出还需要 \((I_r,K_s)\) 的交叉块。Gather 一侧输入后，再按剩下的一侧分片计算，就能覆盖这些输出位置。</p>
-<figure class="article-figure" id="matmul-demo"><h3>从分片表达式生成通信步骤</h3><p>选择 A、B 各维使用的 mesh 轴，观察本地乘法、gather 和归约顺序。时间栏使用 BF16、989 TFLOP/s 每卡算力及选定带宽，通信模型只包含字节项。</p><div class="widget" data-interactive>
+<p>矩阵乘法 \(C_{ik} = \sum_j A_{ij} B_{jk}\) 里，\(J\) 是要求和消去的<strong>收缩维</strong>，\(I\) 和 \(K\) 是留到结果里的<strong>输出维</strong>。分片之后，每张卡本地乘出来的数是不是最终答案，只看一件事：手头有没有凑齐这个输出位置所需的全部 \(J\) 项。按收缩维和输出维的分片方式，所有组合都能归到下面四种情形（和下方探索器里的编号一一对应）：</p>
+<ol>
+<li><strong>情形 1：收缩维完整，输出维各占不同轴。</strong>比如 \(A[I_X, J] \cdot B[J, K_Y]\)，每张卡手里的 \(J\) 都是完整的，本地一乘直接得到最终结果 \(C[I_X, K_Y]\)，<strong>零通信</strong>。</li>
+<li><strong>情形 2：只有一边的收缩维被切开。</strong>比如 \(A[I, J_X] \cdot B[J, K]\)，两边对齐不上，有两条路可选：要么先沿 \(X\) 把 \(A\) AllGather 回完整 \(J\) 再算；要么在本地免费把 \(B\) 也按 \(X\) 切成 \(B[J_X, K]\)，转成情形 3 算出部分和，再去归约输出 \(C\)。走哪条路，直接比输入和输出的通信字节数就行。</li>
+<li><strong>情形 3：两边的收缩维沿同一条轴切开。</strong>比如 \(A[I, J_X] \cdot B[J_X, K]\)，每张卡本地只能算出一小段求和：
+$$C^{(r)}_{ik} = \sum_{j \in J_r} A_{ij} B_{jk},$$
+在探索器里记作 \(C[I, K]\{U_X\}\)，表示沿 \(X\) 轴尚未归约的<strong>部分和</strong>。必须把沿 \(X\) 各卡的结果加起来才覆盖完整 \(J\)：下游要完整副本就做 <strong>AllReduce</strong>，下游接受沿输出维切分就做 <strong>ReduceScatter</strong>，通信量直接少一半。（如果 \(A\)、\(B\) 的 \(J\) 分别切在 \(X\) 和 \(Y\) 两条不同轴上，先 AllGather 更便宜的一侧，就能退回情形 2。）</li>
+<li><strong>情形 4：两个输出维撞在了同一条轴上。</strong>这是一个特别容易漏掉的坑，比如 \(A[I_X, J] \cdot B[J, K_X]\)。虽然 \(J\) 完整，但按上一节的规则，输出矩阵不可能合法地写成 \(C[I_X, K_X]\)——rank \(r\) 手里只有 \((I_r, K_r)\) 这块对角区域，所有 \(r \neq s\) 的交叉块 \((I_r, K_s)\) 全缺着。解法也很直接：先 AllGather 体积较小的一侧输入，解除轴冲突，再按另一侧的分片本地算完。</li>
+</ol>
+<figure class="article-figure" id="matmul-demo"><h3>从分片表达式生成通信步骤</h3><p>切换 A、B 各维度的分片轴，观察本地计算与通信的拆分步骤。耗时按 BF16、单卡 989 TFLOP/s 算力和所选带宽估算，通信时间此处只计字节传输项。</p><div class="widget" data-interactive>
         <div class="w-grid" style="grid-template-columns: 1fr 1.25fr; gap: 22px">
           <div style="display: grid; gap: 8px; font-size: 17px; align-content: start">
             <div>A 的 I：<span class="seg mm-seg" data-k="aI"><button data-v="" aria-pressed="true">—</button><button data-v="X">X</button><button data-v="Y">Y</button></span></div>
@@ -165,16 +183,16 @@ $$T_{AR}\approx2(N-1)\alpha+\frac{2(N-1)V}{N\beta}.$$
         </div>
       </div>
     </figure>
-<p>这个探索器沿选定路线累加通信，再与每卡计算进行比较。“若完全重叠”是二者最大值；实际依赖可能要求先 gather 再乘，最终延迟需要按执行图相加。选择布局时还应计入接下来的层：一次较贵的输出重排，可能让多个后续算子持续保持高效分片。</p>
+<p>探索器里的“若完全重叠”取的是通信与计算两者的较大值，属于理想下界。真跑起来时，如果矩阵乘必须等前一步 AllGather 全部回来才能开工，两段耗时就得老老实实相加。另外，挑布局不能只算单层矩阵乘的账：有时顺手把输出做成 ReduceScatter，或者花一次重排换个布局，后面一连串算子都能零通信地算下去，整段网络的总账反而更省。</p>
 <h2 id="adjoint">7. 反向传播和重叠也是布局问题</h2>
-<p>All-gather 的输出在多个 rank 上被使用，反向时这些使用者对同一输入分片的梯度要相加，并交回原拥有者，所以其线性伴随是 reduce-scatter SUM。反过来，reduce-scatter 的伴随是 all-gather。具体训练框架还会按 loss 和梯度归一化约定做缩放；先保持求和语义，再核对平均发生在哪里。</p>
-<p>通信与计算能够重叠的前提是数据分块和依赖允许。把一次很大的 gather 分为多块后，可以边接收后续块，边计算已就绪块；更多块也意味着更多启动和调度成本。一个实际问题是寻找足够大的块，让矩阵乘仍然高效，同时能把慢链路传输藏到计算后面。</p>
-<p>Collective 的顺序也是执行契约：同一个 group 上，各 rank 对应的操作类型、元素数和 dtype 必须匹配。模型分支、可变专家交换或梯度累积改变顺序时，按操作序号对齐记录即可检查契约。发现一边是 broadcast、另一边是 all-reduce，就沿控制流找到第一次分歧；提高超时不会改变这些数学输入。</p>
+<p>前向确定了通信，反向其实不用重推，直接找每个操作的<strong>线性伴随（adjoint）</strong>就行。前向做 <strong>AllGather</strong> 时，一张卡的分片被复制给了组里所有卡去用；到了反向，所有使用者对这一分片产生的梯度必须加起来、交回原拥有者——这正好是 <strong>ReduceScatter（SUM）</strong>。反过来，前向 ReduceScatter 的反向就是 AllGather；而 AllReduce（SUM）是自伴随的，反向依然是 AllReduce（SUM）。至于梯度要不要除以 \(N\) 取平均，那是框架按 loss 归一化约定乘上的标量系数，先把求和语义理清，再看缩放放在哪一步。</p>
+<p>算耗时账时常假设通信能藏在计算后面，但能不能真的重叠，取决于数据依赖给不给拆块的空间。拿“先 AllGather 再做矩阵乘”来说，整块一起等的话，计算单元只能干坐着；把一次大 gather 切成几个微块（chunk），就能搭出流水线——网卡在搬下一块时，GPU 已经在算刚到手的这一块。代价是切得越细，启动和调度开销越多，矩阵乘太小还会掉 Tensor Core 利用率。工程上要找的，就是那个刚好够大、算子依然跑得满，同时又能把慢链路传输塞进计算里的块大小。</p>
+<p>最后一条实战里最常踩的坑：<strong>同一个 process group 上的 collective 调用顺序是一份严格契约。</strong>组里所有 rank 必须按完全一致的顺序发起同样的操作，张量元素数和 dtype 也得严丝合缝。一旦条件分支、MoE 变长路由或梯度累积边界没对齐，0 号卡在等 Broadcast，1 号卡却进了 AllReduce，任务就会一路卡死到 watchdog 超时。碰到这种 hang，调大 timeout 只会让你多干等几十分钟，真正管用的是拉出各 rank 的调用轨迹（例如 PyTorch Flight Recorder），按操作序号对齐，找到<strong>第一次出现分歧的位置</strong>，顺着控制流把分支修齐。</p>
 <h2 id="practice">8. 从字节账本到布局选择</h2>
-<div class="article-exercise"><h3>练习 1：四卡通信量</h3><p>四卡 all-reduce，每卡输入 8 MiB。求每轮发送量、轮数和每卡总发送量。若下一层只需要和的一个四分片，改用什么操作？</p><details><summary>展开解答</summary><p>每轮 2 MiB，六轮，共 12 MiB/卡。Reduce-scatter 只需三轮、6 MiB/卡，得到完整和的一个分片。</p></details></div>
-<div class="article-exercise"><h3>练习 2：临界消息大小</h3><p>N=8，启动延迟 2 μs/轮，带宽 50 GB/s。启动项与字节项何时相等？</p><details><summary>展开解答</summary><p>\(V_*=N\alpha\beta=8\times2\times10^{-6}\times50\times10^9=800000\) B，约 781.25 KiB。此时两项各为 28 μs。</p></details></div>
-<div class="article-exercise"><h3>练习 3：本地结果需要求和吗</h3><p>计算 \(A[I_X,J_Y]B[J_Y,K]\)，X=2、Y=4。写出本地输出含义、归约组，以及输出保持 I 分片时的最终布局。</p><details><summary>展开解答</summary><p>本地结果包含 I 的一个二分片、全部 K，但只求和了 J 的一个四分片。因此沿 Y 组 all-reduce，得到 \(C[I_X,K]\)，并在 Y 上复制。若后续允许 K 再沿 Y 切，可改用 reduce-scatter，得到 \(C[I_X,K_Y]\)。</p></details></div>
-<div class="article-exercise"><h3>练习 4：Gather 权重还是归约输出</h3><p>X 完整 shape 为 [32,4096]，权重 W 为 [4096,16384]，沿输入维分到四卡，BF16。比较“all-gather 完整 W”与“本地乘后 all-reduce Y”的每卡发送字节，忽略启动时间。</p><details><summary>展开解答</summary><p>完整 W 为 128 MiB，all-gather 每卡发送 \(3/4\times128=96\) MiB。Y 为 \(32\times16384\times2=1\) MiB，all-reduce 每卡发送 1.5 MiB。这个小 token 行数下，本地切 X、乘出部分和再归约的字节量更小，计算也分到四卡。</p></details></div>
+<div class="article-exercise"><h3>练习 1：四卡通信量</h3><p>4 卡做 Ring AllReduce，每卡输入 8 MiB。求每轮发送量、总轮数和每卡总发送量。如果下一层只需要总和的四分之一分片，该换成什么操作？</p><details><summary>展开解答</summary><p>每轮发 \(8/4 = 2\text{ MiB}\)，共 \(2(4-1) = 6\) 轮，每卡累计发送 12 MiB。如果下一层只要总和的一个四分片，直接换 ReduceScatter：只跑 3 轮，每卡发 6 MiB，省掉一半通信。</p></details></div>
+<div class="article-exercise"><h3>练习 2：临界消息大小</h3><p>取 \(N=8\)、每轮启动延迟 \(\alpha=2\,\mu\text{s}\)、有效单向带宽 \(\beta=50\text{ GB/s}\)，消息多大时启动项和传输项正好打平？</p><details><summary>展开解答</summary><p>代入拐点公式 \(V_*=N\alpha\beta=8\times2\times10^{-6}\times50\times10^9=800{,}000\text{ B}\)，换算成二进制正好是 781.25 KiB。此时启动项和传输项各占 28 μs，总耗时 56 μs。</p></details></div>
+<div class="article-exercise"><h3>练习 3：本地结果需要求和吗</h3><p>在 \(X=2, Y=4\) 的 mesh 上计算 \(A[I_X,J_Y]\cdot B[J_Y,K]\)。每张卡本地算出来的是什么？需要在哪个通信组里归约？若输出保留 \(I\) 的分片，最终布局是什么？</p><details><summary>展开解答</summary><p>本地乘法覆盖了 \(I\) 的二分片和完整的 \(K\)，但收缩维 \(J\) 只加了四分之一，所以算出的是沿 \(Y\) 未归约的部分和 \(C[I_X,K]\{U_Y\}\)。接下来沿 \(Y\) 轴做 AllReduce，得到 \(C[I_X,K]\)（沿 \(Y\) 轴复制）；如果下游允许把 \(K\) 也沿 \(Y\) 切开，改用 ReduceScatter 就能直接拿到 \(C[I_X,K_Y]\)，通信量减半。</p></details></div>
+<div class="article-exercise"><h3>练习 4：Gather 权重还是归约输出</h3><p>输入 \(X\) 完整形状为 \([32,4096]\)，权重 \(W\) 形状为 \([4096,16384]\) 且沿 4096 这一维切分到 4 卡，精度均为 BF16。忽略启动时间，比较“先 AllGather 还原 \(W\)”与“本地切 \(X\) 算部分和再 AllReduce \(Y\)”的每卡发送字节。</p><details><summary>展开解答</summary><p>完整权重 \(W\) 占 \(4096\times16384\times2 = 128\text{ MiB}\)，先 AllGather 还原它，每卡要发 \(\frac{3}{4}\times128 = 96\text{ MiB}\)。换一条路，把 \(X\) 在本地免费切出对应的 1024 维，各卡算完部分和再对输出 \(Y\) 做 AllReduce：完整 \(Y\) 只有 \(32\times16384\times2 = 1\text{ MiB}\)，每卡只需发 \(2\times\frac{3}{4}\times1 = 1.5\text{ MiB}\)——通信量差了 64 倍，而且矩阵乘的计算也顺带分摊到了 4 张卡上。</p></details></div>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html">NCCL 集合操作</a>。</li><li><a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">nccl-tests：algbw 与 busbw 定义</a>。</li><li><a href="https://github.com/NVIDIA/nccl/issues/1409">NCCL #1409</a>：不同 rank 的操作序号与类型失配。</li><li><a href="https://pytorch.org/blog/flight-recorder-a-new-lens-for-understanding-nccl-watchdog-timeouts/">PyTorch Flight Recorder</a>：集合调用轨迹与依赖分析。</li><li><a href="/posts/scaling-tensor-parallel/">张量并行</a> · <a href="/posts/scaling-context-parallel/">上下文并行</a> · <a href="/posts/distributed-inference/">分布式推理</a>。</li></ul>
 </article><nav class="series-pager" data-series="scaling"></nav></main><footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"ranks": "当前集合通信组的 rank 数 N", "volume": "每卡完整输入张量大小 V，单位字节；all-gather 采用最终完整输出大小", "latency": "每轮通信启动延迟 α，单位秒", "bandwidth": "有效单向通信带宽 β，单位字节/秒"}, "scopes": {}}</script>
@@ -480,4 +498,4 @@ function elem(tag,attrs,text,parent){const e=document.createElementNS(ns,tag);fo
 const fmt=(x,n=1)=>Number(x).toFixed(n), bytes=x=>x>=2**20?fmt(x/2**20)+' MiB':fmt(x/1024)+' KiB';
 
  function cost(){const V=2**+$('cc-size').value,n=+$('cc-n').value,bw=+$('cc-bw').value,send=2*(n-1)/n*V,a=2*(n-1)*2,b=send/(bw*1000);$('cc-sizeo').textContent=bytes(V);$('cc-start').textContent=fmt(a)+' μs';$('cc-data').textContent=fmt(b)+' μs';$('cc-total').textContent=fmt(a+b)+' μs';$('cc-send').textContent=bytes(send);}
- ['cc-size','cc-n','cc-bw'].forEach(id=>$(id).addEventListener('input',cost));cost();})();</script><script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+ ['cc-size','cc-n','cc-bw'].forEach(id=>$(id).addEventListener('input',cost));cost();})();</script><script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

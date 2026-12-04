@@ -19,47 +19,50 @@
 @media(prefers-reduced-motion:reduce){.engine-fill{transition:none}}
 </style></head><body><header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>Prefix caching：相同的开头，只算一次</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header><nav class="series" data-series="systems"></nav><article class="prose">
-<p>一个客服系统的每条请求都带着同一段系统提示词、工具定义和产品手册。第一条请求已经为这些位置算过每一层的 K/V；下一条请求沿着相同前缀继续，便可以直接使用这些缓存，把计算从第一个不同的位置接上。这就是 prefix caching。</p>
-<p>复用的对象是一次模型计算的中间结果。要让它正确、稳定且真正降低首 token 延迟，需要同时解决三个问题：怎样证明前缀相同，缓存块的生命周期怎样管理，以及省下的计算能抵消多少查找和读取成本。</p>
+<p>线上跑一个客服或 Agent 系统，每条请求前面往往都挂着同一段几千 token 的系统提示词、工具定义和产品手册。第一条请求已经把这些位置每一层的 K/V 算了一遍；后面来的请求只要开头相同，根本没必要重算，直接把现成的 KV 接过来，从第一个不一样的 token 往下接着跑 prefill 就行。这就是 prefix caching。</p>
+<p>听起来直白，但真正落到推理引擎里，要同时把三件事搞对：怎么保证两段前缀算出来的 K/V 确实一模一样、命中之后究竟能省多少算力和首 token 延迟，以及共享块和私有块挤在同一个显存池里时，什么时候该留、什么时候该踢。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#identity">相同前缀怎样产生相同 KV</a></li><li><a href="#hash">用哈希链描述每一个完整前缀</a></li><li><a href="#boundary">命中长度怎样对齐到块边界</a></li><li><a href="#work">命中以后，后缀还要做多少工作</a></li><li><a href="#lifecycle">共享块什么时候可以回收</a></li><li><a href="#engineering">从命中异常定位到具体层次</a></li><li><a href="#exercises">练习：边界、身份与收益</a></li><li><a href="#lab">用哈希链实验检查复用边界</a></li></ol></nav><h2 id="identity">相同前缀怎样产生相同 KV</h2>
-<p>在因果 Transformer 中，第 \(j\) 个位置的状态只由位置 \(0\ldots j\) 的输入以及模型配置决定。固定模型权重、adapter、位置编码、attention 配置和输入后，这个位置每层的 K/V 就被确定了。因此，两条请求的共同 token 前缀可以共享同一段 KV。</p>
-<p>这里的“输入”从 tokenizer 之后开始核对。相同的可见句子可能因为 chat template、空白、特殊 token 或工具顺序而变成不同的 token ID。多模态模型还需要把图像、音频等特征纳入身份；LoRA 请求需要带上 adapter 标识及版本。租户隔离可以通过命名空间或 cache salt 实现，使不同隔离域具有不同的缓存键。</p>
-<p>一个实用的缓存身份可以写为 \(I=(M,A,P,X,S)\)：\(M\) 是模型版本，\(A\) 是 adapter 版本，\(P\) 是位置配置，\(X\) 是额外输入特征，\(S\) 是隔离命名空间。模型进程中恒定的项目可以绑定在整个缓存池上；会随请求变化的项目应进入每个请求的键。完整身份让同一个 token 序列对应唯一的计算上下文。</p>
+<p>在因果注意力（causal attention）下，位置 \(j\) 看不到后面的任何内容，它每一层的 K/V 只取决于位置 \(0\ldots j\) 的输入和模型自身配置。只要权重、LoRA adapter、位置编码和 attention 配置没变，两条请求前面重合的那段 token 算出来的 K/V 就是同一份，拿来直接用不会改变后续结果。</p>
+<p>注意，这里核对的不是原始文本，而是 <strong>tokenizer 之后的 token ID 序列</strong>。肉眼看上去一模一样的一句话，换个 chat template、多一个空格，或者改一下特殊 token 与工具定义的排列顺序，切出来的 token ID 就会提前分叉。光对上 token ID 也还不够：多模态输入里，同一个占位符 token 背后可能挂着不同的图像或音频特征；开了 LoRA 的服务，不同 adapter 算出的 K/V 完全不同；多租户场景下，哪怕两条请求碰巧输入一致，也通常会通过命名空间或 cache salt 强行隔离，避免跨租户共享缓存。</p>
+<p>工程上会把决定 K/V 的上下文收束成一个缓存身份 \(I=(M,A,P,X,S)\)，分别对应模型版本、adapter 版本、位置编码配置、多模态等额外特征，以及隔离命名空间。像模型权重这类在进程生命周期里恒定不变的项，直接绑定在整个缓存池上就行；只有会随请求变化的字段，才需要拼进每条请求的缓存键里。</p>
 <h2 id="hash">用哈希链描述每一个完整前缀</h2>
-<p>设每个缓存块容纳 \(\htmlData{symbol=b}{b}\) 个 token。第 \(j\) 块的键 \(h_j\) 可以由上一块的键、本块 token ID 和额外身份组成：</p>
+<p>推理引擎通常按固定大小的块（block）管理 KV cache，设每块存 \(\htmlData{symbol=b}{b}\) 个 token。要快速判断“到第 \(j\) 块为止的整段前缀是否命中”，不需要每次都把前面几千个 token 重扫一遍，而是把相邻的块串成一条哈希链——第 \(j\) 块的键 \(h_j\) 由上一块的键、本块的 \(b\) 个 token ID 和该块附带的额外身份信息共同决定：</p>
 $$h_j=\operatorname{Hash}\big(h_{j-1},\;x_{jb:(j+1)b},\;I_j\big).$$
-<p>上一块的哈希把全部更早历史接进来。若只对当前块的 token 求哈希，两个完全不同的上下文恰好以同样几个词结束，就会错误共享这一块。哈希链把每块与它之前的完整前缀绑定，后缀的键会随着前面任意 token 的改变而变化。</p>
-<figure class="engine-figure" id="hash-demo"><h3>修改一个 token，哪些块还能命中？</h3><div class="engine-controls"><label>修改位置 <input id="change-position" type="range" min="0" max="12" value="5"><output id="change-label">5</output></label></div><p>原请求为 token ID 0…12，每块 4 个位置；新请求把选中位置改成 99。</p><div id="hash-tokens" class="engine-tokens"></div><div class="figure-scroll"><table><thead><tr><th>块</th><th>位置</th><th>哈希链状态</th></tr></thead><tbody id="hash-rows"></tbody></table></div><div id="hash-result" class="engine-readout"></div></figure>
-<p>图中位置 5 属于第二块，第一块仍可复用 4 个 token。第二块内容发生变化，其键改变；第三块即使自己的 token 没变，父哈希已经变化，因此也需要重新计算。查询沿前缀向后进行，找到首个缺口后，剩下的输入就由前向计算接续。</p>
-<p>序列化本身也属于协议。将整数数组、模型版本和额外键用确定的顺序、类型和编码序列化，再求哈希；字符串拼接容易把不同字段组合映射成相同文本。需要跨语言、跨进程交换缓存键时，还应固定序列化格式与哈希算法版本。</p>
+<p>把上一块的哈希 \(h_{j-1}\) 喂进这一块，就等于把更早的全部历史一起绑了进来。反过来想，如果只对本块的 \(b\) 个 token 求哈希，两条完全不同的对话只要在某一段碰巧出现相同的几个词，就会撞出同一个键、串用错误的 KV。串成链以后，前面哪怕改了一个 token，后面所有块的键都会跟着连锁失效。</p>
+<figure class="engine-figure" id="hash-demo"><h3>修改一个 token，哪些块还能命中？</h3><div class="engine-controls"><label>修改位置 <input id="change-position" type="range" min="0" max="12" value="5"><output id="change-label">5</output></label></div><p>原请求包含 13 个 token（ID 0…12），每块存 4 个；拖动滑块把选中位置改成 99。</p><div id="hash-tokens" class="engine-tokens"></div><div class="figure-scroll"><table><thead><tr><th>块</th><th>位置</th><th>哈希链状态</th></tr></thead><tbody id="hash-rows"></tbody></table></div><div id="hash-result" class="engine-readout"></div></figure>
+<p>默认改的是位置 5，它落在第 1 块（位置 4…7）里：第 0 块不受影响，直接复用 4 个 token；第 1 块内容变了，键自然对不上；第 2 块虽然自己的 token 一个没动，但父哈希 \(h_1\) 已经变了，同样没法复用。查询时引擎会从第 0 块往后逐块匹配，一旦遇到第一个缺口就立刻停下，后面的位置全部交给 prefill 重算——即便更后面碰巧还有旧块残留，也不能跨过缺口去接。</p>
+<p>顺带一提，求哈希前的序列化不能拿字符串直接拼接了事——比如 <code>["ab","c"]</code> 和 <code>["a","bc"]</code> 拼出来就是同一个串。token 数组、模型版本和额外字段必须按确定的顺序、类型和结构化编码序列化后再算哈希；如果缓存键还要跨进程或跨语言复用（例如调度网关和推理引擎各自计算键），序列化格式和哈希算法版本也得统一钉死。</p>
 <h2 id="boundary">命中长度怎样对齐到块边界</h2>
-<p>设 prompt 长为 \(\htmlData{symbol=n}{N}\)，已匹配的完整前缀长度为 \(H\)。如果接口只保存 K/V，生成首个输出还需要某个输入位置经过输出层得到 logits。对只复用整块的实现，可用命中长度满足</p>
+<p>设 prompt 长度为 \(\htmlData{symbol=n}{N}\)，缓存块大小为 \(b\)。就算整条 prompt 之前一字不差地跑过，只要缓存里只存了各层的 K/V 而没存最终 logits，引擎也<strong>至少得留出最后一个 token 重新跑一遍前向</strong>，才能经过输出层算出首个生成 token 的 logits。再加上缓存通常只按整块入索引（未填满的尾块不共享），实际可用的命中长度有一个硬上限：</p>
 $$\htmlData{symbol=h}{H_{\mathrm{use}}}\le b\left\lfloor\frac{N-1}{b}\right\rfloor.$$
-<p>这个边界来自“至少留一个输入位置继续算 logits”和“以完整块命中”两个要求。prompt 为 13 token、块大小为 4 时，最多复用 12 个位置；prompt 恰为 12 token 时，整块粒度的实现会复用前 8 个，再计算最后 4 个。若系统还缓存最终 logits，或支持更细的复用边界，应按那套接口重新计算。</p>
-<p>这也是排查“相同 prompt 为何没有 100% 命中”的第一步：查看返回的 cached token 数，确认它与块大小、最后 logits 的生成方式一致，再检查缓存身份或驱逐。完整块发布前必须已经完成 K/V 写入；异步计算中应在结果完成后更新“可命中”状态。</p>
+<p>拿 \(b=4\) 举两个例子就一目了然：prompt 长 13 时，最多复用前 12 个 token（3 个整块），正好把最后 1 个留给前向算 logits；但如果 prompt 恰好长 12，为了留出至少 1 个 token，整块粒度的实现反而只能命中前 8 个，最后 4 个都得重算。所以排查“一模一样的 prompt 为什么没到 100% 命中”时，第一步就是拿返回的 cached token 数对着这个上限核一下，先排除块对齐的影响，再去查身份键和驱逐。</p>
+<p>除了长度边界，还有一个并发里的可见性边界：一块完整的 K/V 必须在真正写完后，才能挂进哈希索引对外暴露。在异步调度下，如果在前向 kernel 还没写完显存时就提前把块标记成“可命中”，紧随其后的请求就会直接读到半成品脏数据。</p>
 <h2 id="work">命中以后，后缀还要做多少工作</h2>
-<p>命中前 \(H\) 个位置后，投影和 MLP 只需处理剩余 \(N-H\) 个输入。后缀的 query 仍要读取前面的 K/V。若按完整 causal attention 的 query-key 配对数计量，原始工作为 \(N(N+1)/2\)，复用前缀省去 \(H(H+1)/2\)：</p>
+<p>命中前 \(H\) 个位置后，Q/K/V 投影和 MLP 这些逐 token 计算的部分确实只剩 \(N-H\) 行要做，计算量按比例缩减。但 attention 没法按同样比例打折——后缀里的每一个 query 都没有现成输出，它仍然得回头看前面全部历史位置的 K/V，逐一算打分、对 value 加权。按标准 causal attention 的 query-key 配对数算，冷启动要算 \(N(N+1)/2\) 对，命中前缀只省掉了前缀内部那块小三角形 \(H(H+1)/2\)：</p>
 $$A_{\mathrm{remain}}=\frac{N(N+1)-H(H+1)}{2}.$$
-<p>当 \(N=4096\)、\(H=3072\) 时，输入位置减少 75%，attention 配对从 8,390,656 降到 3,670,528，省约 56.25%。原因可以沿每个后缀 query 追踪：它自身没有缓存输出，必须重新与允许读取的历史 key 计算分数，再对 value 加权。</p>
-<figure class="engine-figure" id="saving-demo"><h3>把命中率换成计算量和首 token 时间</h3><div class="engine-controls"><label>复用位置 H <input id="hit-input" type="range" min="0" max="4080" step="16" value="3072"><output id="hit-value">3072</output></label></div><div class="engine-bars" id="saving-bars"></div><div class="engine-readout" id="saving-result"></div><figcaption>N=4096；时间模型为固定 55 ms 加每个未复用位置 0.05 ms。条形长度表示相对冷启动的剩余比例。</figcaption></figure>
-<p>一个简化首 token 预算是 \(T_{\mathrm{cold}}=Q+F+cN\)、\(T_{\mathrm{hot}}=Q+F+c(N-H)+T_{\mathrm{lookup}}\)。其中 \(Q\) 是排队时间，\(F\) 是固定成本，\(c\) 是每个待处理位置的平均成本，查找成本由 \(T_{\mathrm{lookup}}\) 表示。排队占比高时，节省的 prefill 计算可能主要体现为服务器容量增加；单请求 TTFT 的变化还取决于到达负载。</p>
+<p>省下的 attention 配对比例大致是 \((H/N)^2\)，而不是线性的 \(H/N\)。比如 \(N=4096\)、\(H=3072\) 时，待处理的输入 token 少了 75%，但 attention 配对数只从 8,390,656 降到 3,670,528，省了约 56.25%——剩下的四成多工作量，大半都花在后缀回头扫那 3072 个缓存 K/V 上。</p>
+<figure class="engine-figure" id="saving-demo"><h3>把命中率换成计算量和首 token 时间</h3><div class="engine-controls"><label>复用位置 H <input id="hit-input" type="range" min="0" max="4080" step="16" value="3072"><output id="hit-value">3072</output></label></div><div class="engine-bars" id="saving-bars"></div><div class="engine-readout" id="saving-result"></div><figcaption>N=4096，按固定开销 55 ms、每未复用 token 0.05 ms 估算；条形长度表示相对冷启动的剩余比例。</figcaption></figure>
+<p>把首 token 时间（TTFT）拆开，冷启动与热命中可以粗略写成：</p>
+$$T_{\mathrm{cold}}=Q+F+cN,\qquad T_{\mathrm{hot}}=Q+F+c(N-H)+T_{\mathrm{lookup}}.$$
+<p>其中 \(Q\) 是排队等待时间，\(F\) 是调度、网络和首个输出步这类固定开销，\(c\) 是每个未复用 token 的平均 prefill 耗时，\(T_{\mathrm{lookup}}\) 则是查表和搬运缓存的开销。只有省下来的 \(cH\) 明显压过 \(T_{\mathrm{lookup}}\)，单请求延迟才真能降下来；而到了高负载、\(Q\) 占大头的时候，单条请求的 TTFT 改善会被排队时间稀释，不过省下的 prefill 算力会直接换算成整机吞吐提升，反过来把队列压短。</p>
 <h2 id="lifecycle">共享块什么时候可以回收</h2>
-<p>缓存块有两个不同的使用状态：活动请求正在引用它，或当前无人引用但保留着可供未来命中的内容。请求完成时减少引用计数；引用归零后，块可以进入可驱逐队列。分配压力出现时，再移除哈希索引并将物理块交给新请求。</p>
-<p>完整前缀块适合只读共享。请求各自追加到私有尾部，页表保持自己的逻辑顺序。若实现允许共享未满尾块，写入前需要 <a href="/posts/paged-attention/#sharing">copy-on-write</a>：取得新块、复制有效位置、更新写入请求的页表，然后追加新内容。</p>
-<p>活动请求与保留前缀共同使用有限的物理块池。设总容量为 1000 块，活动请求独占或共享引用了 700 个不同物理块，另有 250 个无人引用的缓存块。新一轮需要 120 块时，可以使用 50 个空闲块，再驱逐 70 个缓存块。分配以后仍能保留 180 个缓存块。一个前缀被 20 条请求共享时，容量账本只计算它占据的物理块数，引用计数则记录 20 个使用者。</p><p>因此，缓存命中与并发容量之间存在直接联系。共享热点前缀能同时节省 prefill 和活动请求的 KV 空间；保留无人使用的长尾前缀则消耗未来可分配容量。准入时应统计不同物理块、活动引用和可驱逐块，驱逐策略可结合近期复用频率、前缀长度与重算成本。更新或回滚请求输入时，从首个变化块开始重建哈希链，让每个键始终对应当前的 token 前缀。</p>
+<p>物理块在缓存池里只有两种状态：要么正被活跃请求引用（不能动），要么已经没人用了，但内容还留在显存里等下一个命中的请求。请求结束时给它引用的块减一；引用计数归零的块不会立刻清空，而是挂进可驱逐队列（比如按 LRU 排序），等显存紧张、新请求要分配块时，再把它的哈希索引摘掉，把物理块回收交给新请求。</p>
+<p>写满的共享前缀块是只读的，大家共用同一份物理内存，各自把后续 token 写进自己的私有尾块，靠页表维护逻辑顺序就行。只有当引擎为了更细粒度的复用、允许多个请求共享同一个还没填满的尾块时，写入前才需要做 <a href="/posts/paged-attention/#sharing">copy-on-write</a>：申请新块、把已有内容拷过去、更新当前请求的页表，再接着往后写。</p>
+<p>活跃请求和闲置缓存共用同一池子里的物理块，记账时必须把“物理块数”和“引用次数”分清楚。假如总容量是 1000 块，活跃请求（含独占与共享）一共占了 700 个不同物理块，池子里还留着 250 个无人引用的缓存块，剩下 50 个纯空闲块。此时新来一批请求需要 120 块，引擎会先吃掉 50 个空闲块，再从可驱逐队列里踢掉 70 个缓存块，分配完还能保留 180 个缓存块。要是某段热门系统提示词被 20 条并发请求共享，它在容量账上只算一份物理块，引用计数记作 20——共享热点前缀既省 prefill 算力，也省并发时的 KV 显存。</p>
+<p>反过来，把大量只用过一次的长尾前缀一直留着，就会挤占新请求的可用容量。所以驱逐策略往往不能只看“谁最久没用”，还要综合复用频率、前缀长度和重算成本；另外，遇到会修改历史输入（例如编辑前文或回滚）的场景时，必须从第一个变动的块开始重建哈希链，不能让旧键继续挂在索引里。</p>
 <h2 id="engineering">从命中异常定位到具体层次</h2>
-<p><strong>重复发送相同请求，命中一直很短。</strong>先保存实际 token ID，求两次输入的最长公共前缀；再按块边界向下取整。时间戳、随机 request 标记、工具序列化顺序和模板差异，都可能让前部过早分叉。把长期稳定的内容放在可共享的前部，可变内容放在后面，并对规范化后的输入做回归检查。</p>
-<p><strong>首次与再次请求输出发生明显变化。</strong>使用同一权重、确定性解码和固定输入，分别禁用与启用 prefix cache，比较首个差异位置的 logits。重点核对图片特征、adapter、绝对位置、token 截断后的哈希重建和“已写入”状态。对于浮点误差，记录最大误差与 top 候选间距；对于错误身份，直接检查缓存键对应的输入记录。</p>
-<p><strong>命中率高，TTFT 仍然变慢。</strong>把请求时间拆成排队、查找、KV 搬运、后缀计算和响应。远程缓存可能需要跨机搬运；长前缀的多次哈希查询也会占用 CPU。用同一请求比较冷缓存、热本地缓存和热远程缓存，查看到底是哪一项在增长，再决定缓存的驻留位置与驱逐策略。</p>
-<p>度量命中时同时保留请求数和 token 数。128-token 与 10000-token 请求若都命中前 96 个位置，省下的输入行数相同，命中比例分别为 75% 与 0.96%，剩余后缀也有很大差别。按请求统计时，两者都会计为一次命中。将命中 token 数、复用字节、被驱逐块数与实际 prefill 时间联系起来，才能解释业务上的收益。</p>
+<p><strong>重复发一样的请求，命中却很短。</strong>先别猜，直接把两次请求经过 tokenizer 后的 token ID 存下来求最长公共前缀，再按块大小向下取整，就能看出是输入变了还是缓存丢了。十有八九是前缀里混进了动态字段——比如每条请求现拼的时间戳、随机 request ID、顺序不固定的 JSON 工具定义，或者模板多了一个换行。把稳定不变的系统提示词和文档放到最前面，动态内容统一挪到后面，命中率往往立刻回来。</p>
+<p><strong>开了缓存，第二次请求的输出明显变了。</strong>先关掉随机采样（固定确定性解码），拿同一条输入分别在关闭和开启 prefix cache 下各跑一次，逐位比对 logits，找到第一个分叉的位置。如果最大误差在浮点噪声量级、只是正好撞上 top-1 和 top-2 极度接近的临界点，多半是归约顺序不同带来的数值漂移；要是 logits 差出一大截，那就是串了身份或读到脏块——重点查多模态特征、LoRA adapter、位置编码偏移、截断后有没有重建哈希，以及块是不是在写完前就提前发布了。</p>
+<p><strong>命中率很高，TTFT 反而没降甚至更慢。</strong>把请求耗时拆成排队、查索引、搬运 KV、算后缀、回包五段。常见坑有两个：一是缓存落在了主机内存或远端节点，跨 PCIe 或网络拉回 KV 的时间把省下的 prefill 全吃回去了；二是超长前缀逐块算哈希、锁索引表把 CPU 调度线程拖慢了。拿同一条请求对比冷启动、热本地缓存和热远端缓存三组数据，就能一眼定位是哪一段在拖后腿。</p>
+<p>看监控指标时，别只盯“请求命中率”。一条 128 token 的短请求和一条 10000 token 的长请求，如果都命中前 96 个 token，按请求数统计都是“命中”，但前者省了 75% 的输入，后者只省了 0.96%，对显存和 prefill 延迟的贡献天差地别。把 <strong>token 级命中率</strong>、被驱逐块数和实际 prefill 耗时并排着看，才能反映真实的业务收益。</p>
 <h2 id="exercises">练习：边界、身份与收益</h2>
-<div class="engine-exercise"><h3>1. 从哪一块开始重算？</h3><p>prompt 长 65，块大小 16。两条请求的第 35 个零基位置首次不同。已有原请求的所有完整块。求可复用 token 数与待重算数。</p><details><summary>参考解答</summary><p>位置 35 位于第三块 [32,47]，前两块共 32 个 token 可复用，剩余 33 个重算。后续块的父哈希发生变化，因此查询在第三块处停止。</p></details></div>
-<div class="engine-exercise"><h3>2. 估计首 token 收益</h3><p>prompt 4000 token，命中 3072；固定时间 55 ms，每个未复用位置 0.05 ms，忽略查找时间。计算冷热 TTFT 与加速比。</p><details><summary>参考解答</summary><p>冷请求为 55+4000×0.05=255 ms；热请求为 55+928×0.05=101.4 ms；加速比约 2.515。节省 153.6 ms 的输入计算，固定成本保留。</p></details></div>
-<div class="engine-exercise"><h3>3. 共享与驱逐怎样进入容量账本？</h3><p>池中共有 256 块。三条活动请求共享 32 块前缀，各有 40 块私有历史；另外保留 80 个无人引用的缓存块。新请求需要 48 个额外块。最少驱逐多少块？其中一条活动请求完成后，可释放多少活动容量？</p><details><summary>参考解答</summary><p>活动物理块为 32+3×40=152，空闲块为 256−152−80=24，所以最少驱逐 24 个缓存块。一个活动请求完成后，它的 40 个私有块失去活动引用；共享前缀还有两条请求引用，继续保留。这 40 块可以作为缓存驻留，也可在下次分配时回收。</p></details></div>
+<div class="engine-exercise"><h3>1. 从哪一块开始重算？</h3><p>prompt 长 65，块大小 16。两条请求从 0 开始编号，在位置 35 处首次不同，原请求的所有完整块都已在缓存里。求可复用 token 数与待重算数。</p><details><summary>参考解答</summary><p>位置 35 落在第 2 块（0 基，覆盖位置 32…47），前面的第 0、1 两块共 32 个 token 可复用，剩下 33 个需要重算。从第 2 块起后续所有块的父哈希都变了，所以匹配停在这里。</p></details></div>
+<div class="engine-exercise"><h3>2. 估计首 token 收益</h3><p>prompt 4000 token，命中 3072；固定时间 55 ms，每个未复用位置 0.05 ms，忽略查找时间。计算冷热 TTFT 与加速比。</p><details><summary>参考解答</summary><p>冷启动耗时 55 + 4000 × 0.05 = 255 ms；热命中只需处理剩余 928 个 token，耗时 55 + 928 × 0.05 = 101.4 ms，加速比约 2.515×。虽然输入计算省了 153.6 ms，但 55 ms 的固定开销纹丝不动，拉低了整体加速比。</p></details></div>
+<div class="engine-exercise"><h3>3. 共享与驱逐怎样进入容量账本？</h3><p>池中共有 256 块。三条活跃请求共享 32 块前缀，各有 40 块私有历史；另外还留着 80 个无人引用的缓存块。新请求需要 48 个额外块。最少要驱逐多少块？其中一条活跃请求完成后，可释放多少活跃容量？</p><details><summary>参考解答</summary><p>活跃请求实际占用的物理块为 32 + 3 × 40 = 152 块（共享前缀只算一份），池里还剩 256 − 152 − 80 = 24 个纯空闲块，因此至少要驱逐 24 个缓存块。当其中一条活跃请求结束时，它独占的 40 个私有块引用计数归零，转入可驱逐队列；共享的 32 块前缀还有两条请求在用，不会释放。所以可释放的活跃容量是 40 块，它们既可以留作缓存等下次命中，也能在后续分配紧张时直接回收。</p></details></div>
 <h2 id="lab">用哈希链实验检查复用边界</h2>
 <p><a href="/posts/prefix-caching/lab.py" download>下载 lab.py</a>，运行：</p><pre><code>python3 lab.py
-python3 lab.py --block-size 4 --change-position 8</code></pre><p>默认修改位置 5，输出 <code>reused=4 recompute=9</code>；位置改成 8 后，可复用 8 个 token。实验还检查模型与租户身份隔离、完整块边界、缺失前块时的终止，以及 4096-token attention 的配对账本。</p>
-<p>给命名空间加入 adapter 版本，模拟同一 token 序列切换 adapter；再给块池增加容量上限，记录长前缀被驱逐后下一次请求的命中变化。正确性实验与命中统计组合起来，才构成一份可解释的缓存实现。</p>
+python3 lab.py --block-size 4 --change-position 8</code></pre><p>默认把位置 5 改成 99，输出 <code>reused=4 recompute=9</code>；改成位置 8 后，前两块完整命中，复用变成 8 个 token。脚本内置的自检还会顺带验证模型与租户隔离、满块与 logits 边界、前缀缺块时立即截断，以及 4096 token 下的 attention 配对数。</p>
+<p>如果想继续往下试，可以往命名空间里切换 adapter 版本，验证同一串 token 会不会彻底失配；也可以给缓存池加上容量上限和 LRU 驱逐，观察长前缀被挤掉后下一轮命中率怎么变化。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://docs.vllm.ai/en/latest/design/prefix_caching/">vLLM Prefix Caching 设计</a>：块身份、额外键、引用与驱逐。</li><li><a href="https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/">Automatic Prefix Caching</a>：重复提示词与多轮会话场景。</li><li><a href="https://arxiv.org/abs/2309.06180">PagedAttention</a>：共享 KV 块与内存管理。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main><footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"b": {"label": "b · 每块 token 数", "description": "共享缓存以此粒度建立块哈希。", "unit": "token/块"}, "n": {"label": "N · Prompt 长度", "description": "当前请求的全部输入位置数。", "unit": "token"}, "h": {"label": "Huse · 实际复用长度", "description": "满足完整块和最后 logits 边界后可直接复用的前缀位置数。", "unit": "token"}}}</script><script src="/assets/article-steps.js?v=1c7283b439be"></script><script>(()=>{const $=id=>document.getElementById(id);const fmt=(v,n=2)=>Number(v).toFixed(n);const bars=(rows,max=1)=>rows.map(r=>`<div class="engine-bar"><span>${r[0]}</span><div class="engine-track"><div class="engine-fill ${r[2]||''}" style="width:${Math.max(0,Math.min(100,100*r[1]/max))}%"></div></div><span>${fmt(r[1],3)}</span></div>`).join('');
@@ -68,4 +71,4 @@ $('change-position').addEventListener('input',hashUpdate);hashUpdate();
 function savingUpdate(){let N=4096,H=+$('hit-input').value,total=N*(N+1)/2,remaining=total-H*(H+1)/2,cold=55+.05*N,hot=55+.05*(N-H);$('hit-value').value=H;$('saving-bars').innerHTML=bars([['输入行数',(N-H)/N],['Attention',remaining/total,'alt'],['TTFT',hot/cold]]);$('saving-result').textContent=`剩余 ${N-H} 个输入位置；${remaining.toLocaleString()} 对 query-key。TTFT：${fmt(cold,1)} → ${fmt(hot,1)} ms，加速 ${fmt(cold/hot)}×。`;}
 $('hit-input').addEventListener('input',savingUpdate);savingUpdate();
 })();</script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script></body></html>

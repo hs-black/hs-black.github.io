@@ -52,54 +52,67 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>Linear attention：把历史写进状态</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>普通 attention 会保存每个历史位置的 K/V，新 query 到来时再逐项读取。Linear attention 选择另一种记忆方式：把历史持续写入一个固定形状的状态，新 query 直接读取这个状态。上下文继续增长时，状态的张量形状保持不变。</p>
-<p>这种做法把问题从“保留每个位置”转成“怎样压缩和更新历史”。要理解它的速度、容量和质量，需要同时看求和的重排、归一化分母、遗忘门以及状态写入规则。</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>标准 softmax attention 的记忆方式很直白：每个历史 token 都留一份 K/V，新 query 到来时再把整张表扫一遍。上下文一拉长，KV cache 就跟着膨胀，解码每一步从显存里搬的数据也越来越多。Linear attention 换了另一种思路：不再按位置存历史，而是把历史持续压进一个<strong>固定形状的状态矩阵</strong>，新 query 直接查这份状态。就算上下文涨到几十万 token，状态的张量形状也不变。</p>
+<p>这么做把 KV cache 压成了常数，但也把难题从「怎么快点读整张表」转成了「怎么往一块有限的画布里写新内容，还不把旧记忆糊成一团」。顺着这条主线往下拆，核心其实就是四件事：怎么通过重排求和消掉二次复杂度、固定状态的显存账怎么算、怎么靠遗忘门和 Delta rule 管住有限容量，以及训练分块和推理工程里最容易踩的坑。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#kernel">把历史求和放到 query 之前</a></li><li><a href="#recurrence">每个输入怎样更新两个状态</a></li><li><a href="#capacity">固定状态究竟有多大</a></li><li><a href="#gates">遗忘门怎样分配历史权重</a></li><li><a href="#delta">Delta rule 先读旧答案，再写误差</a></li><li><a href="#chunks">训练时把历史和块内关系分开</a></li><li><a href="#engineering">Padding、状态复用与精度问题</a></li><li><a href="#exercises">计算与实现练习</a></li><li><a href="#lab">验证三种计算顺序</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
 <h2 id="kernel">把历史求和放到 query 之前</h2>
-<p>先选择特征映射 \(\phi\)，把 query 和 key 映射到 \(r\) 维空间，并定义相似度 \(\phi(q_t)^\top\phi(k_j)\)。使用非负特征时，可以把这些相似度归一化成权重。位置 \(t\) 的输出为：</p>
-$$y_t=\frac{\sum_{j\le t}\phi(q_t)^\top\phi(k_j)v_j^\top}{\sum_{j\le t}\phi(q_t)^\top\phi(k_j)+\epsilon}.$$
-<p>这里把 value 看作列向量，公式的输出为行向量；\(v_j\) 有 \(d_v\) 个分量。分子利用矩阵乘法的结合律，把与历史有关的项先求和：</p>
-$$\htmlData{symbol=state}{S_t}=\sum_{j\le t}\phi(k_j)v_j^\top\in\mathbb R^{r\times d_v},\qquad z_t=\sum_{j\le t}\phi(k_j)\in\mathbb R^r,\qquad y_t=\frac{\phi(q_t)^\top S_t}{\phi(q_t)^\top z_t+\epsilon}.$$
-<p>这种重排精确计算的是所选特征核定义的 attention。标准 softmax 使用指数点积相似度；若希望逼近它，需要另外分析特征映射的近似能力。实际线性模型也可以直接学习适合递推状态的参数。</p>
+<p>标准 attention 之所以甩不掉 KV cache，根子在 \(\exp(q_t^\top k_j)\) 这一项：指数把当前 query 和历史 key 死死耦合在一起，你没法在 \(q_t\) 到来之前先把历史合并掉。</p>
+<p>Linear attention 的切入点就是拆开这份耦合。先选一个特征映射 \(\phi\)，把 query 和 key 映到 \(r\) 维空间，直接用内积 \(\phi(q_t)^\top\phi(k_j)\) 当相似度。只要 \(\phi\) 输出非负，这些相似度就可以直接归一化成权重。设 \(v_j\in\mathbb R^{d_v}\) 为列向量，位置 \(t\) 的输出（行向量）写成：</p>
+$$y_t=\frac{\sum_{j\le t}\big(\phi(q_t)^\top\phi(k_j)\big)\,v_j^\top}{\sum_{j\le t}\phi(q_t)^\top\phi(k_j)+\epsilon}.$$
+<p>内积变成线性运算之后，矩阵乘法的结合律就能派上用场——把只依赖当前位置的 \(\phi(q_t)^\top\) 提到求和号外面，剩下的求和项就完全只和历史有关：</p>
+$$y_t=\frac{\phi(q_t)^\top\sum_{j\le t}\phi(k_j)v_j^\top}{\phi(q_t)^\top\sum_{j\le t}\phi(k_j)+\epsilon}=\frac{\phi(q_t)^\top \htmlData{symbol=state}{S_t}}{\phi(q_t)^\top z_t+\epsilon},$$
+<p>其中分子和分母各自对应一个累计状态：</p>
+$$\htmlData{symbol=state}{S_t}=\sum_{j\le t}\phi(k_j)v_j^\top\in\mathbb R^{r\times d_v},\qquad z_t=\sum_{j\le t}\phi(k_j)\in\mathbb R^r.$$
+<p>注意，这一步重排在代数上是<strong>完全精确</strong>的，它算的就是核函数 \(\phi(q)^\top\phi(k)\) 定义出来的 attention。至于它离标准 softmax 差多远，那是特征映射 \(\phi\) 本身逼近能力的问题；现代线性模型大多不再执着于模拟 softmax，而是直接端到端学出一套适合递推更新的映射与门控。</p>
 <h2 id="recurrence">每个输入怎样更新两个状态</h2>
-<p>新 token 到来时，只需追加一个外积和一个向量：\(S_t=S_{t-1}+\phi(k_t)v_t^\top\)，\(z_t=z_{t-1}+\phi(k_t)\)。然后用当前 query 读取它们。外积表示 key 的每个特征分量分别携带 value 的全部分量，因而状态是一个矩阵。</p>
-<figure class="article-figure" id="state-demo"><h3>把三条历史压入一个 2×2 状态</h3><p>映射后的 keys 依次为 [1,0]、[0,1]、[1,1]，values 为 [2,1]、[4,3]、[3,2]。每步写入一个外积，最后用 query=[2,1] 读取。</p><div class="table-wrap"><table><thead><tr><th>状态</th><th>第 0 行</th><th>第 1 行</th></tr></thead><tbody><tr><th>S</th><td id="state-row0"></td><td id="state-row1"></td></tr><tr><th>z</th><td id="state-z0"></td><td id="state-z1"></td></tr></tbody></table></div><div class="figure-metric" id="state-output"></div></figure>
-<p>三次更新后，\(S=\begin{bmatrix}5&amp;3\\7&amp;5\end{bmatrix}\)，\(z=[2,2]^\top\)。query 为 [2,1]，分子是 [17,11]，分母是 6，所以输出为 [17/6,11/6]。沿着原始定义逐项计算权重，也会得到同一个结果。</p>
-<p>分母维护了总权重的尺度。把相同 key/value 重复写入，分子和分母同时按次数增长，归一化后的输出保持一致。\(\epsilon\) 用来处理很小的分母；在误差比较中，dense、递推和分块三条路径应使用同一种加法或截断规则。</p>
+<p>把求和改写成递推，推理时的每一步就非常轻了。新 token 进来时，往旧状态里追加一个外积和一个向量，再用当前 query 读出结果即可：</p>
+$$S_t = S_{t-1} + \phi(k_t)v_t^\top,\qquad z_t = z_{t-1} + \phi(k_t).$$
+<p>为什么 \(S_t\) 是矩阵而不是向量？因为外积 \(\phi(k_t)v_t^\top\) 相当于按 key 的每个特征维度，分别把整份 value 记进对应的那一行，形成一张按特征索引的关联记忆表。</p>
+<figure class="article-figure" id="state-demo"><h3>把三条历史压入一个 2×2 状态</h3><p>映射后的 keys 依次为 [1,0]、[0,1]、[1,1]，values 为 [2,1]、[4,3]、[3,2]。每步往状态里累加一个外积，最后用 query=[2,1] 读取。</p><div class="table-wrap"><table><thead><tr><th>状态</th><th>第 0 行</th><th>第 1 行</th></tr></thead><tbody><tr><th>S</th><td id="state-row0"></td><td id="state-row1"></td></tr><tr><th>z</th><td id="state-z0"></td><td id="state-z1"></td></tr></tbody></table></div><div class="figure-metric" id="state-output"></div></figure>
+<p>三步写完，状态变成 \(S=\begin{bmatrix}5&amp;3\\7&amp;5\end{bmatrix}\)，\(z=[2,2]^\top\)。用 query \([2,1]\) 去读，分子是 \([2,1]S=[17,11]\)，分母是 \([2,1]\cdot[2,2]=6\)，得到输出 \([17/6,\,11/6]\)。如果你老老实实回到定义，算出它和三条历史的内积权重 \([2,1,3]\) 再加权平均，结果分毫不差。</p>
+<p>这里分母 \(z_t\) 干的是「稳住尺度」的活：把同一对 key/value 重复写入几次，分子和分母一起成倍放大，除完之后输出纹丝不动。至于分母里的 \(\epsilon\)，是为了兜底极小分母防止除零。顺带一提，写单测拿 dense、递推和分块三条路径对精度时，三条路径处理 \(\epsilon\) 的方式必须统一（都直接加，或者都做下界截断），否则遇到小分母就会冒出假误差。</p>
 <h2 id="capacity">固定状态究竟有多大</h2>
-<p>一个头需要保存 \(rd_v+r\) 个元素。若使用 FP32 状态，每个元素 4 B，\(r=d_v=128\)，一个头占 \((128^2+128)\times4=66,048\) B，约 64.5 KiB。批量请求、层数和头数都会线性放大这份状态。</p>
-<p>作为比较，一个普通 KV 头在每个历史位置保存两份 128 维 BF16 向量，需要 \(2\times128\times2=512\) B。66,048/512=129，因此在这个具体配置下，线性状态的容量相当于 129 个 KV 位置。短序列时要直接比较两份实际账本；长序列时，固定状态会逐渐体现容量优势。</p>
-<p>计算成本同样取决于状态维度。一个 token 的状态更新和读取各涉及 \(r d_v\) 量级工作，总长度 \(T\) 时约为 \(O(Trd_v)\)。特征维度 \(r\) 提高了记忆表达能力，也增加了每步读写和乘加。</p>
-<p>把单头状态换成服务预算也很直接。若 32 层、每层 16 个线性状态头，每头 64.5 KiB，一条请求共需 32.25 MiB，32 条请求需 1032 MiB。卷积缓存、门控辅助状态和其他 attention 层还要另加。混合架构的一部分层使用固定状态，另一部分层仍保存随长度增长的 KV，应分别按层统计。</p>
-<p>计算上，每个 token 的外积更新与状态读取都要接触整个 \(r\times d_v\) 矩阵。单个很小的请求可能无法提供足够任务占满 GPU；把多条独立请求、多个头和各层调度起来，才能利用设备并行度。训练使用更大 chunk 时，矩阵乘获得更多复用，而块末状态更新与块内临时张量也会增长。因此 chunk 大小同时影响吞吐、峰值内存与数值累加顺序。</p>
-<p data-topic-bridge="algorithm-expansion">固定状态还可以从离散动力系统推导出来。<a href="/posts/state-space-models/">S4、Mamba 与 SSD</a>把状态转移、输入选择和分块矩阵计算连在一起，可以用同一组输入检验逐步递推与并行计算的结果。</p>
+<p>先算显存账。单个头要存 \(S_t\) 和 \(z_t\)，一共 \(rd_v+r\) 个数。拿常见尺寸 \(r=d_v=128\)、状态用 FP32（4 字节）存来算，一个头占 \((128^2+128)\times 4=66{,}048\text{ B}\)，也就是 64.5 KiB。</p>
+<p>拿它和普通 KV cache 比一下更有体感：一个普通 KV 头在每个历史位置存 K、V 两条 128 维 BF16 向量，每个 token 占 \(2\times128\times2=512\text{ B}\)。拿 \(66{,}048 / 512\) 一除，刚好等于 <strong>129</strong>。换句话说，在这套配置下，序列短于 129 个 token 时线性状态甚至比 KV cache 还占地方；真正拉开差距是在几万、几十万 token 的长上下文里——KV cache 一路线性飙升，线性状态始终钉死在 64.5 KiB。</p>
+<p>换算到在线服务的总预算也很直观：假设 32 层、每层 16 个线性头，单条请求的状态就是 \(32\times16\times64.5\text{ KiB}=32.25\text{ MiB}\)，32 路并发一共 1,032 MiB（约 1 GiB）。如果模型里还带了短卷积缓存，或者是线性层与标准全注意力层混用的架构，把卷积缓存和全注意力层的 KV cache 按层另算加上就行。</p>
+<p>再看计算账。每来一个 token，状态更新和读取都要把整张 \(r\times d_v\) 矩阵扫一遍，总长度 \(T\) 的计算量是 \(O(Trd_v)\)。特征维度 \(r\) 越大，矩阵能装下的独立关联越多，但显存占用、带宽开销和乘加量也同步线性上涨。落到 GPU 硬件上还有个很现实的问题：解码时单个请求每个 token 只对这张 \(r\times d_v\) 矩阵做一次外积和一次向量-矩阵乘，算术强度很低，单条请求根本喂不饱 GPU，必须靠多条并发请求和多个头把并行度撑起来；而训练时则会切成分块矩阵乘（见下文<a href="#chunks">分块计算</a>），把算力拉回 Tensor Core 的甜点区，这时块大小决定了矩阵复用率和块内临时张量显存之间的平衡。</p>
+<p data-topic-bridge="algorithm-expansion">固定状态的写法不只这一条推导路径，它也能直接从离散动力系统长出来。<a href="/posts/state-space-models/">S4、Mamba 与 SSD</a> 从状态转移和输入选择一路推到分块矩阵计算，正好可以和这里的递推、并行路径对照着看。</p>
 <h2 id="gates">遗忘门怎样分配历史权重</h2>
-<p>持续累加会让很早的内容长期占据状态。引入标量遗忘门 \(\htmlData{symbol=gate}{\alpha_t}\in[0,1]\)，令 \(S_t=\alpha_t S_{t-1}+\phi(k_t)v_t^\top\)，并对归一化状态使用相同门控。历史位置 \(j\) 到当前 \(t\) 的保留系数为 \(\prod_{u=j+1}^{t}\alpha_u\)。每经过一次更新，旧内容就乘上这一轮的门。</p>
-<figure class="article-figure" id="gate-demo"><h3>遗忘门怎样改变三个 value 的贡献</h3><p>keys 和 query 的特征都为 1，values 为 [2,4,8]。第二次更新使用门 0.5，最后一次门可调。</p><label>最后一次门 α <input id="gate-alpha" type="range" min="0" max="1" step="0.05" value="0.25"><output id="gate-alpha-value"></output></label><div class="figure-bars" id="gate-bars"></div><div class="figure-metric" id="gate-output"></div></figure>
-<p>最后一轮门为 0.25 时，三个保留系数为 [0.125,0.25,1]，分子为 \(0.125\times2+0.25\times4+8=9.25\)，分母为 1.375，输出 \(74/11\approx6.727\)。通道级门控则为状态的不同方向学习不同的衰减速度。</p>
-<p>递推变换 \(S\mapsto aS+b\) 可以组合为 \((a_2,b_2)\circ(a_1,b_1)=(a_2a_1,a_2b_1+b_2)\)。组合具有结合性，因此训练可以使用 parallel scan 或分块算法；生成时仍按 token 逐步更新。</p>
+<p>光靠加法往状态里堆历史有个硬伤：几千步之前的旧内容和刚进来的 token 占着一样的权重，话题一换，旧记忆清不掉，整张状态很快就被噪声填满。最直接的解法是加一个标量遗忘门 \(\htmlData{symbol=gate}{\alpha_t}\in[0,1]\)，每次写入新内容前先把旧状态按比例缩一轮，分母状态 \(z_t\) 跟着一起缩：</p>
+$$S_t = \htmlData{symbol=gate}{\alpha_t} S_{t-1} + \phi(k_t)v_t^\top,\qquad z_t = \alpha_t z_{t-1} + \phi(k_t).$$
+<p>顺着递推展开，历史上第 \(j\) 步写进去的内容传到当前位置 \(t\) 时，一共经过了 \(t-j\) 轮衰减，留下的系数恰好是中间所有门的连乘 \(\prod_{u=j+1}^{t}\alpha_u\)。只要某一步把门关得很小，它之前的所有旧记忆就会被一键压低。</p>
+<figure class="article-figure" id="gate-demo"><h3>遗忘门怎样改变三个 value 的贡献</h3><p>把 keys 和 query 的特征都设为 1，位置 0、1、2 依次写入 value [2, 4, 8]。写入位置 1 时的门固定为 0.5，拖动滑块调节最后一步的门 \(\alpha\)。</p><label>最后一次门 α <input id="gate-alpha" type="range" min="0" max="1" step="0.05" value="0.25"><output id="gate-alpha-value"></output></label><div class="figure-bars" id="gate-bars"></div><div class="figure-metric" id="gate-output"></div></figure>
+<p>默认把最后一步的门拉到 0.25 时，三个位置的保留系数依次是 \([0.5\times0.25,\,0.25,\,1]=[0.125,\,0.25,\,1]\)。于是分子为 \(0.125\times2+0.25\times4+8=9.25\)，分母为 \(1.375\)，输出 \(74/11\approx6.727\)——最新的 8 占了大头。上面示范的是整张状态共用一个标量门；实际模型往往把门控细化到通道甚至元素级，让不同维度各管各的遗忘速度，有的方向快进快出记局部语法，有的方向衰减很慢留着记全局主题。</p>
+<p>加了遗忘门之后，每一步变成了仿射变换 \(S\mapsto aS+b\)，会不会因此丢掉训练并行性？不会。因为两个仿射变换可以合并成一个：</p>
+$$(a_2,b_2)\circ(a_1,b_1)=(a_2a_1,\;a_2b_1+b_2),$$
+<p>而这种组合满足结合律。所以训练时依然可以靠 parallel scan 或分块矩阵乘整段并行算完，到了推理生成阶段再切回逐 token 递推。</p>
 <h2 id="delta">Delta rule 先读旧答案，再写误差</h2>
-<p>加法更新会把重复出现的相似 key 持续叠加。Delta rule 先用当前 key 读取旧状态，再写入目标与预测的差：</p>
+<p>遗忘门能腾空间，但下手太粗——一关门，把该忘的和不该忘的一起打折。如果同一个 key 对应的值改了，纯加法只会把新旧两个值叠在一起，谁也覆盖不掉谁。Delta rule 换了个更精准的写法：先拿当前 key \(k_t\) 去读一遍旧状态，看看记忆里原本存的答案 \(\widehat v_t\) 是什么，然后<strong>只把目标与旧答案的差值写回去</strong>：</p>
 $$\widehat v_t=S_{t-1}^{\top}k_t,\qquad S_t=S_{t-1}+\beta_t k_t(v_t-\widehat v_t)^{\top}.$$
-<p>这里 \(S\) 采用 key 特征在行、value 分量在列的布局，\(\beta_t\) 控制更新幅度。对单位范数的 key，再次读取该 key 时，误差会乘以 \(1-\beta_t\)。标量状态从 2 逼近目标 5、\(\beta=0.5\) 时，连续三次得到 3.5、4.25、4.625。</p>
-<p>key 范数改变了实际更新力度。标量 key=2、旧状态=1、目标 value=5、\(\beta=0.5\)，旧读出为 2，新状态为 \(1+0.5\times2\times(5-2)=4\)，新读出达到 8。单位范数或其他稳定化约束因此是算法定义的重要组成部分。门控线性 attention、DeltaNet 和 Gated DeltaNet 使用不同的更新与归一化方案，部署时状态形状和 kernel 必须对应具体模型。</p>
+<p>这里 \(S\) 依然是 key 特征在行、value 分量在列，\(\beta_t\) 控制这一步的覆盖力度（本质上是在对记忆误差 \(\frac{1}{2}\|S^\top k_t-v_t\|^2\) 做一步在线梯度下降）。写完之后马上用同一个 \(k_t\) 再读一遍，误差的变化一目了然：</p>
+$$v_t - S_t^\top k_t = \big(1 - \beta_t\|k_t\|^2\big)\,(v_t - \widehat v_t).$$
+<p>如果 \(k_t\) 是单位向量（\(\|k_t\|=1\)），每更新一次误差就乘上 \(1-\beta_t\)。比如标量状态从 2 逼近目标 5、取 \(\beta=0.5\)，连写三次会干净利落地收敛到 3.5、4.25、4.625，误差每次砍半。</p>
+<p>但一旦 \(k_t\) 的范数没管住，公式里的 \(\|k_t\|^2\) 就会放大有效步长，直接导致过冲。拿标量 \(k=2\)、旧状态 \(S=1\)、目标 \(v=5\)、\(\beta=0.5\) 试一下：旧读出是 2，新状态算出来是 \(1+0.5\times2\times(5-2)=4\)，再拿 \(k=2\) 一读直接飙到 8——因为有效步长 \(\beta\|k\|^2=2\)，把原本的误差 \(+3\) 一脚踹翻成了 \(-3\)。所以对 \(k_t\) 做 L2 归一化（或约束步长）不是锦上添花的技巧，而是 Delta rule 不发散的前提。像门控线性 attention（GLA）、DeltaNet 和 Gated DeltaNet 在门控、归一化以及是否保留显式分母 \(z_t\) 上各有取舍，落到推理引擎里，状态布局和 kernel 必须按具体变体一一对应。</p>
 <h2 id="chunks">训练时把历史和块内关系分开</h2>
-<p>一个 chunk 的输出由两部分组成：当前 query 读取上一个 chunk 的状态，以及当前 chunk 内的因果关系。令 \(Q_c,K_c\) 已经完成特征映射，\(A_c=\operatorname{tril}(Q_cK_c^\top)\)，则分子为 \(Q_cS_{\mathrm{prev}}+A_cV_c\)，分母为 \(Q_cz_{\mathrm{prev}}+A_c\mathbf1+\epsilon\)。块末再更新 \(S\leftarrow S+K_c^\top V_c\)、\(z\leftarrow z+\sum K_c\)。</p>
-<p>这条分解让块内工作使用矩阵乘法，又让块间只传递固定状态。正确性可以用三角 dense 核、逐 token 递推和不同 chunk 大小互相校验。带门控或 delta 更新时，要使用对应的块内递推展开；边界状态仍需与逐 token 路径一致。</p>
-<p>跨 chunk 保存的状态要有清晰的提交时机。某个 chunk 完成后，状态应包含该 chunk 的所有有效 token；继续处理下一块时，只追加新的位置。若重试逻辑把同一块再次写入，状态会重复累加，即使张量形状完全合法，输出也会偏移。可以给状态附上“已消费 token 数”，并用前缀重跑与状态续写两条路径验证相同边界。</p>
-<p>Packed sequence 训练把多条短序列放进一个连续张量，kernel 需要明确的序列边界。在每条新序列开始处，状态回到该序列的初始值。有效 token 的梯度也应只依赖同一序列的历史。测试时把两条差异很大的序列拼接，逐条独立运行作参考，既能发现前向状态泄漏，也能发现反向的边界处理问题。</p>
+<p>推理时每次只来一个 token，逐项递推顺理成章；可训练时如果把几万个 token 写成一个串行循环，GPU 的 Tensor Core 基本都在干等。反过来，退回完整的 \(T\times T\) dense 矩阵又丢掉了线性复杂度的意义。工程上的标准折中是<strong>分块（chunkwise）计算</strong>：把长序列切成长度为 \(C\) 的小块，每块的输出拆成两部分——读取上一块传过来的旧状态，再加上本块内部的因果注意力。</p>
+<p>令 \(Q_c,K_c\in\mathbb R^{C\times r}\) 为本块做完特征映射后的 query 和 key，\(V_c\in\mathbb R^{C\times d_v}\) 为本块 value，\(A_c=\operatorname{tril}(Q_cK_c^\top)\) 为块内下三角因果相似度矩阵，那么整块的输出和块末状态更新可以全部写成矩阵乘法：</p>
+$$\text{分子}=\underbrace{Q_c S_{\mathrm{prev}}}_{\text{跨块历史}}+\underbrace{A_c V_c}_{\text{块内因果}},\qquad \text{分母}=Q_c z_{\mathrm{prev}}+A_c\mathbf1+\epsilon,$$
+$$S\leftarrow S_{\mathrm{prev}}+K_c^\top V_c,\qquad z\leftarrow z_{\mathrm{prev}}+K_c^\top\mathbf1.$$
+<p>这样块内计算跑满矩阵乘，块与块之间只传一份固定状态。写完 kernel 后，用三角 dense 核、逐 token 递推和几个不同 chunk 大小互相跑一遍对拍，正确性就能钉死。换成带门控或 delta 更新的变体时，块内也要展开对应的衰减因子或误差项，但验收标准一样：块末状态和每一步输出都得和逐 token 递推严丝合缝。</p>
+<p>分块实现落到长序列训练或流式推理时，还有两个高频工程坑。第一个是<strong>状态提交的幂等性</strong>：线性状态本质上是累加器，不是覆盖写。一个 chunk 跑完才应该把该块所有有效 token 提交进状态，下一块只追加新位置；一旦重试或流水线恢复逻辑不小心把同一块再写一遍，张量形状完全合法、程序也不会报错，但状态已经被重复累加、输出悄无声息地偏掉了。最稳妥的防线是给状态绑上一个「已消费 token 数」，同时拿整段前缀重跑和断点状态续写两条路径对拍同一边界。</p>
+<p>第二个是 <strong>packed sequence 的边界隔离</strong>：训练时常把多条短序列拼成一条连续长张量来省 padding，这时 kernel 必须明确知道每条序列在哪断开——新序列开头要把状态清回初始值，反向传播时的梯度也不能跨边界传给上一条序列。测这个坑很简单：把两条数值分布天差地别的序列拼一起跑一遍，再拆开各自单独跑一遍，前向输出和输入梯度但凡对不上，就说明状态或梯度漏过了边界。</p>
 <h2 id="engineering">Padding、状态复用与精度问题</h2>
-<p><strong>加了左 padding 后，有效输出变小。</strong>检查 padding 是否同时影响分子和分母。只把 padding 的 value 置零，会让它对 \(S\) 的更新消失，但 \(\phi(k)\) 仍可能进入 \(z\)。例如有效项的分子为 6、分母为 2，额外 padding key 向分母加 1 后，输出从 3 降到 2。对加法归一化状态，padding 步应保持 \(S,z\) 均不变；也可以先 unpad，再用序列边界描述有效 token。</p>
-<p><strong>请求单独运行正常，复用状态后串内容。</strong>确认状态属于哪条请求、哪一层与哪一个模型版本。请求完成或新序列开始时重置状态；batch 重排时，状态槽位随请求 ID 一起移动。保存 prefix 状态时还要保存卷积等辅助状态，后续分支使用独立的可写副本。</p>
-<p><strong>长序列逐渐出现数值偏差。</strong>分别记录状态最大值、分母最小值和输出误差，先用 FP32 状态对照 BF16。非负特征累积会扩大数值范围，门控可限制历史增长；很小的分母会放大量化误差。评估时同时观察长距离检索、顺序记忆和语言建模质量，状态容量与任务中的信息量需要共同匹配。</p>
-<p>固定状态还改变了检索问题的形式。普通 KV 为每个位置保留独立向量，线性状态把多个关联压在同一个矩阵里；相似 key 可能竞争相同的状态方向。可以固定状态维度，逐步增加需要记住的独立 key-value 对，比较精确检索与重复覆盖。再分别增大特征维度、加入遗忘门和使用 delta 更新，观察容量、更新速度与任务质量怎样共同变化。</p>
+<p><strong>加了左 padding 后，有效输出整体变小。</strong>十有八九是 padding 漏进了分母。只把 padding 位置的 value 置零，确实不会污染分子状态 \(S\)，但如果 \(\phi(k)\) 对零向量依然输出正值（比如 \(\mathrm{ELU}(0)+1=1\)），它就会偷偷累加进分母 \(z\)。举个例子：原本有效项分子是 6、分母是 2，输出是 3；padding key 往分母多塞了一个 1，输出直接掉到 2。对于带分母的线性 attention，padding 步必须同时跳过 \(S\) 和 \(z\) 的更新；更干净的做法是干脆先 unpad，再靠序列边界表把有效 token 喂进 kernel。</p>
+<p><strong>单条请求跑着好好的，复用状态就串内容。</strong>先查状态槽位的归属——有没有严格绑定请求 ID、层号和模型版本。请求结束或新序列进来时必须清零；动态组 batch 重排顺序时，状态槽位要跟着请求 ID 一起搬家。如果做 prefix cache 复用公共前缀，别忘了把短卷积之类的辅助状态也一并存下来，而且分叉出去的每条请求必须拿到独立的可写副本，绝不能在原地改写公共前缀状态。</p>
+<p><strong>长序列越往后数值越飘。</strong>排查时先开一份 FP32 状态当对照，同时盯住三个量：状态矩阵的最大幅值、分母的最小值，以及和 FP32 的输出差。非负特征如果不加门控地一路累加，数值范围会不断撑大，BF16 只有 7 位尾数，小更新很快就会被吞掉；反过来，分母掉到很小时又会把低精度量化误差成倍放大。多数推理实现把递推状态本身留在 FP32 里累加，就是为了躲开这两头夹击。</p>
+<p>除了实现 bug，固定状态本身还改变了记忆的物理上限。普通 KV cache 给每个历史位置留独立槽位，只要显存装得下就不会互相干扰；线性状态则把整段历史挤进一张 \(r\times d_v\) 的矩阵里，最多只能无损区分 \(r\) 个线性无关的 key 方向。一旦任务需要精确记住的独立键值对超过状态容量，相近的 key 就会在同一子空间里互相覆盖。这也是纯线性 attention 在长距离精确检索上天然吃亏的原因——工业界要么加大状态维度、引入遗忘门和 delta 纠错，要么直接做成「线性层 + 少量全注意力层」的混合架构来兜底。</p>
 <h2 id="exercises">计算与实现练习</h2>
-<div class="article-exercise"><h3>1. 读取二维状态</h3><p>S=[[5,3],[7,5]]，z=[2,2]，query=[2,1]，ε=0。输出是多少？</p><details><summary>展开解答</summary><p>分子 [17,11]，分母 6，输出 [2.8333,1.8333]。可以再用 keys=[1,0]、[0,1]、[1,1] 对照得到权重 [2,1,3]/6。</p></details></div>
-<div class="article-exercise"><h3>2. 三次遗忘之后还剩多少</h3><p>某次写入之后的三个门依次为 0.8、0.5、0.25，这份历史的保留系数是多少？</p><details><summary>展开解答</summary><p>系数为 0.8×0.5×0.25=0.1。它仍需与其他历史的系数及 query-key 相似度共同归一化。</p></details></div>
-<div class="article-exercise"><h3>3. 非单位 key 的更新</h3><p>标量状态 S=1，key=2，目标 value=5，β=0.5。求 delta 更新后的状态和读出，并给出避免过冲的一个方向。</p><details><summary>展开解答</summary><p>旧读出 2，新状态 4，新读出 8。更新力度包含 key 范数平方，归一化 key 或让 β 随范数调整，都能控制有效步长；具体规则需要与训练算法保持一致。</p></details></div>
+<div class="article-exercise"><h3>1. 读取二维状态</h3><p>已知 \(S=\begin{bmatrix}5&amp;3\\7&amp;5\end{bmatrix}\)、\(z=[2,2]^\top\)、\(q=[2,1]^\top\)，且 \(\epsilon=0\)。输出是多少？</p><details><summary>展开解答</summary><p>分子为 \([2,1]S=[17,11]\)，分母为 \([2,1]\cdot[2,2]=6\)，输出为 \([17/6,\,11/6]\approx[2.8333,\,1.8333]\)。用前文的三条历史 key \([1,0]\)、\([0,1]\)、\([1,1]\) 逐项算权重，也会得到 \([2,1,3]/6\)。</p></details></div>
+<div class="article-exercise"><h3>2. 三次遗忘之后还剩多少</h3><p>某次写入之后连续经过了三个遗忘门 0.8、0.5、0.25，这份历史的保留系数是多少？</p><details><summary>展开解答</summary><p>连乘三个门，保留系数为 \(0.8\times0.5\times0.25=0.1\)。注意这只是衰减后的原始权重因子，最终占比还要和其他历史项以及 query-key 相似度一起归一化。</p></details></div>
+<div class="article-exercise"><h3>3. 非单位 key 的更新</h3><p>标量状态 \(S=1\)，\(k=2\)，目标 \(v=5\)，\(\beta=0.5\)。算出 delta 更新后的状态和读出，并说明怎么避免过冲。</p><details><summary>展开解答</summary><p>旧读出 \(\widehat v=1\times2=2\)，新状态 \(S'=1+0.5\times2\times(5-2)=4\)，新读出 \(4\times2=8\)。过冲是因为有效步长 \(\beta\|k\|^2=0.5\times4=2\)，把原来的误差 \(+3\) 直接翻了号变成 \(-3\)。最常见的办法是对 key 做 L2 归一化（把 \(\|k\|^2\) 钉死在 1），或者把 \(\beta\) 按 \(\|k\|^2\) 缩放，把有效步长压回 \((0,2)\) 以内。</p></details></div>
 <h2 id="lab">验证三种计算顺序</h2>
-<p><a href="/posts/linear-attention/lab.py" download>下载 NumPy 实验</a>，运行 <code>python3 lab.py --seed 7 --chunk 5 --length 19</code>。输出检查递推与 dense 核、分块路径、门控展开和 delta 更新。把 chunk 改为 1、4、7，再加入“在输入前插入 padding，但有效输出保持不变”的断言。若改用 ELU+1 特征映射，三条参考路径应一起更换映射。</p>
-<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2006.16236">Transformers are RNNs</a>：线性 attention 的递推表示。</li><li><a href="https://github.com/fla-org/flash-linear-attention">Flash Linear Attention</a>：状态、chunk 与 recurrent kernels。</li><li><a href="https://github.com/fla-org/flash-linear-attention/issues/1263">FLA #1263</a>：归一化线性 attention 中 padding key 进入分母的复现。</li><li><a href="/posts/kimi-linear/">Kimi Linear</a>：带门控与纠错的实际架构。</li></ul>
+<p><a href="/posts/linear-attention/lab.py" download>下载 NumPy 实验</a>，运行 <code>python3 lab.py --seed 7 --chunk 5 --length 19</code>。脚本会拿逐 token 递推当基准，依次对拍 dense 核、分块路径、手算的 \(2\times2\) 算例、标量遗忘门展开，以及 delta rule 的单位 key 收敛与非单位 key 过冲。动手改两处更有体感：把 <code>--chunk</code> 换成 1、4、7 看输出是否完全一致；再加一条「在输入前拼一段左 padding，有效位置输出不变」的断言。如果想把特征映射换成 \(\mathrm{ELU}(x)+1\)，记得三条路径一起换。</p>
+<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2006.16236">Transformers are RNNs</a>：从核方法推导出线性 attention 的递推形式。</li><li><a href="https://github.com/fla-org/flash-linear-attention">Flash Linear Attention</a>：涵盖 GLA、DeltaNet 等变体的分块与递推 Triton kernel 实现。</li><li><a href="https://github.com/fla-org/flash-linear-attention/issues/1263">FLA #1263</a>：归一化线性 attention 中左 padding key 漏进分母的真实 issue 复现。</li><li><a href="/posts/kimi-linear/">Kimi Linear</a>：结合门控、纠错与混合层设计的完整模型拆解。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"state": {"label": "Sₜ · 关联状态", "description": "截至位置 t 的 key 特征与 value 外积累积，形状 r×dᵥ。", "unit": ""}, "gate": {"label": "αₜ · 遗忘门", "description": "本次更新前对旧状态乘上的保留系数，范围为 0 到 1。", "unit": ""}}}</script>
@@ -112,5 +125,5 @@ $$\widehat v_t=S_{t-1}^{\top}k_t,\qquad S_t=S_{t-1}+\beta_t k_t(v_t-\widehat v_t
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

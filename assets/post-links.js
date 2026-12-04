@@ -407,73 +407,73 @@ window.POST_LINKS = {
 };
 window.POST_META = {
  "activation-sparsity": {
-  "mins": 14
+  "mins": 18
  },
  "attention-residuals": {
-  "mins": 15
+  "mins": 16
  },
  "concept-models": {
-  "mins": 17
+  "mins": 19
  },
  "continuous-batching": {
-  "mins": 8
+  "mins": 12
  },
  "cpu-overhead": {
-  "mins": 9
+  "mins": 12
  },
  "cuda-graph": {
-  "mins": 9
+  "mins": 12
  },
  "cuda-streams": {
-  "mins": 8
+  "mins": 12
  },
  "deepseek-v4": {
   "mins": 58
  },
  "deepseek-v4-flash": {
-  "mins": 12
+  "mins": 15
  },
  "deepseek-v4-flash-inference": {
-  "mins": 15
+  "mins": 17
  },
  "deepseek-v4-pro": {
-  "mins": 13
+  "mins": 15
  },
  "deepseek-v4-pro-inference": {
-  "mins": 15
+  "mins": 18
  },
  "distributed-inference": {
-  "mins": 10
- },
- "dspark": {
-  "mins": 10
- },
- "effective-depth": {
-  "mins": 15
- },
- "engram": {
   "mins": 13
  },
+ "dspark": {
+  "mins": 13
+ },
+ "effective-depth": {
+  "mins": 19
+ },
+ "engram": {
+  "mins": 16
+ },
  "flash-attention": {
-  "mins": 10
+  "mins": 14
  },
  "gemm-optimization": {
-  "mins": 9
+  "mins": 13
  },
  "gradient-checkpointing": {
-  "mins": 9
+  "mins": 12
  },
  "hello-world": {
   "mins": 2
  },
  "hyper-connections": {
-  "mins": 14
+  "mins": 16
  },
  "inference-benchmarking": {
-  "mins": 9
+  "mins": 13
  },
  "iquest-q1": {
-  "mins": 23
+  "mins": 24
  },
  "kimi-k2": {
   "mins": 36
@@ -485,100 +485,100 @@ window.POST_META = {
   "mins": 27
  },
  "kv-cache": {
-  "mins": 20
+  "mins": 21
  },
  "kv-cache-compression": {
-  "mins": 9
+  "mins": 12
  },
  "linear-attention": {
-  "mins": 9
+  "mins": 14
  },
  "llm-engineering": {
   "mins": 2
  },
  "llm-quantization": {
-  "mins": 9
+  "mins": 14
  },
  "lora-qlora": {
-  "mins": 10
+  "mins": 13
  },
  "manifold-hyper-connections": {
-  "mins": 15
+  "mins": 19
  },
  "mini-inference-engine": {
-  "mins": 9
+  "mins": 13
  },
  "model-merging": {
-  "mins": 16
+  "mins": 18
  },
  "moe-upcycling": {
-  "mins": 15
+  "mins": 18
  },
  "multi-adapter-serving": {
-  "mins": 9
+  "mins": 13
  },
  "multimodal-inference": {
-  "mins": 8
+  "mins": 12
  },
  "neural-network-initialization": {
-  "mins": 58
+  "mins": 56
  },
  "next-token": {
-  "mins": 5
+  "mins": 7
  },
  "optimizers": {
-  "mins": 12
- },
- "over-encoding": {
-  "mins": 13
- },
- "paged-attention": {
-  "mins": 21
- },
- "prefill-decode-disaggregation": {
-  "mins": 11
- },
- "prefix-caching": {
-  "mins": 9
- },
- "pretraining-data-curation": {
-  "mins": 12
- },
- "pretraining-data-mixture": {
-  "mins": 14
- },
- "pretraining-mup": {
-  "mins": 16
- },
- "pretraining-objectives": {
-  "mins": 13
- },
- "pretraining-scaling": {
   "mins": 17
  },
- "pretraining-stability": {
+ "over-encoding": {
+  "mins": 17
+ },
+ "paged-attention": {
+  "mins": 23
+ },
+ "prefill-decode-disaggregation": {
+  "mins": 15
+ },
+ "prefix-caching": {
+  "mins": 11
+ },
+ "pretraining-data-curation": {
+  "mins": 15
+ },
+ "pretraining-data-mixture": {
+  "mins": 17
+ },
+ "pretraining-mup": {
+  "mins": 18
+ },
+ "pretraining-objectives": {
   "mins": 14
+ },
+ "pretraining-scaling": {
+  "mins": 20
+ },
+ "pretraining-stability": {
+  "mins": 16
  },
  "qwen3-next": {
   "mins": 56
  },
  "recurrent-depth": {
-  "mins": 12
+  "mins": 16
  },
  "rmsnorm-kernel": {
-  "mins": 10
+  "mins": 14
  },
  "rope-long-context": {
-  "mins": 9
+  "mins": 12
  },
  "sampling-structured-decoding": {
-  "mins": 8
+  "mins": 11
  },
  "scaling-5d": {
   "mins": 31
  },
  "scaling-collectives": {
-  "mins": 10
+  "mins": 14
  },
  "scaling-context-parallel": {
   "mins": 21
@@ -599,13 +599,13 @@ window.POST_META = {
   "mins": 29
  },
  "scaling-mixed-precision": {
-  "mins": 43
+  "mins": 44
  },
  "scaling-moe": {
   "mins": 37
  },
  "scaling-pipeline": {
-  "mins": 10
+  "mins": 15
  },
  "scaling-roofline": {
   "mins": 29
@@ -635,27 +635,27 @@ window.POST_META = {
   "mins": 37
  },
  "sparse-attention": {
-  "mins": 8
- },
- "sparse-pretraining": {
-  "mins": 14
- },
- "speculative-decoding": {
-  "mins": 9
- },
- "state-space-models": {
-  "mins": 13
- },
- "tensor-layouts": {
-  "mins": 8
- },
- "torch-compile": {
-  "mins": 9
- },
- "vla-inference": {
   "mins": 10
  },
- "weight-pruning": {
+ "sparse-pretraining": {
+  "mins": 16
+ },
+ "speculative-decoding": {
+  "mins": 13
+ },
+ "state-space-models": {
+  "mins": 18
+ },
+ "tensor-layouts": {
   "mins": 12
+ },
+ "torch-compile": {
+  "mins": 12
+ },
+ "vla-inference": {
+  "mins": 13
+ },
+ "weight-pruning": {
+  "mins": 15
  }
 };

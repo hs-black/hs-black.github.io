@@ -52,23 +52,23 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>一次只猜一个 token</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-19">2026-10-19</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>给模型输入“今天的天气”，屏幕上的下一段文字怎样出现？一次前向计算会为整个词表产生一组分数，采样器从这些分数中选出一个 token。这个 token 随后成为新的输入，模型再计算下一轮。长答案就是这个循环累积的结果。</p>
-<p>要实现一个能正确生成文本的小程序，需要把三种对象接起来：tokenizer 负责文本与编号的转换，模型把编号序列变成分数，采样器把分数变成下一次选择。它们共同决定输出的内容、长度和停止时机。</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>给模型输入“今天的天气”，屏幕上的回答并不是整段一起冒出来的，而是一个 token 接一个 token 拼出来的。每走一次前向，模型都会给整个词表打一遍分，采样器按分数挑出一个 token，再把它塞回输入跑下一轮——再长的回答，背后都是这个循环。</p>
+<p>想亲手把这套生成循环跑起来，其实只需要接通三个环节：tokenizer 负责把文字和整数编号来回翻译，模型把编号序列变成词表分数，采样器再把分数落成下一个选中的 token。往下我们顺着这条链路走一遍，最后拆一个“单条正常、一拼 batch 就翻车”的经典坑。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#tokens">文本怎样变成模型的输入</a></li><li><a href="#distribution">从 logits 算出下一步概率</a></li><li><a href="#loop">一枚输出怎样进入下一轮</a></li><li><a href="#engineering">单条生成正常，组 batch 后为什么变了</a></li><li><a href="#exercises">练习</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
 <h2 id="tokens">文本怎样变成模型的输入</h2>
-<p>Tokenizer 把文本分成词表中的片段，再把每个片段映射到整数编号。一个片段可能是完整单词、词的一部分、标点或若干字节。中文字符和 token 的数量关系由具体词表决定；统计上下文长度时，直接使用编码得到的编号数。</p>
-<p>例如，某个教学词表把三个候选片段记为“晴”“雨”“雪”。模型接收的是它们对应的编号，embedding 表再把每个编号映射成一个向量。实际模型必须使用训练时配套的 tokenizer 和特殊 token 约定，这样编号才能找到正确的 embedding 行。</p>
-<p>对聊天模型，输入还包含角色分隔符、轮次边界和 assistant 开始标记。应用通常先用模型提供的 chat template 组织消息，再编码成 token。手工拼接“用户：”可能改变模型实际看到的格式；把相同消息分别经过模板和手工路径编码，打印两组编号与解码结果，能直接定位这类差异。</p>
+<p>模型认不得汉字，也认不得英文字母，它只收整数。Tokenizer 干的活就是把字符串切成词表里的片段，再换成对应的整数编号。一个片段可能是一整个英文单词、半截词根、一个标点，或者干脆只是几个字节。所以中文里一个字到底算几个 token，完全取决于词表怎么训的，没有固定比例——算上下文长度时，直接数编码出来的编号个数就行。</p>
+<p>比方说，后面例子里我们会用一个小词表，里面有“晴”“雨”“雪”三个候选。真正送进模型的不是这三个字，而是它们的编号，embedding 表再按编号去查对应的那一行向量。这也就意味着，推理时必须用训练配套的 tokenizer 和特殊 token 约定；换一套词表，同一个编号查出来的就是完全无关的向量。</p>
+<p>到了聊天模型，输入里就不只有正文，还夹着角色分隔符、轮次边界和 assistant 起始标记。写应用时应该先走模型自带的 chat template 把消息拼好，再做编码。不少人图省事自己手拼“用户：……”，结果喂给模型的格式和训练时对不上，输出质量直接掉一截。怀疑格式串味时不用猜，把同一段对话分别过一遍模板和手拼路径，把两边的 token 编号和解码文本打出来，差异一眼就能看出来。</p>
 <h2 id="distribution">从 logits 算出下一步概率</h2>
-<p>设词表大小为 \(V\)，最后一个有效输入位置输出向量 \(z\in\mathbb R^V\)。其中 \(z_j\) 叫第 \(j\) 个 token 的 logit。Softmax 用指数把分数转成非负数，再除以总和：</p>
+<p>设词表大小为 \(V\)。前向算完后，最后一个有效输入位置会吐出一个 \(V\) 维向量 \(z\in\mathbb R^V\)，其中每个分量 \(z_j\) 就是第 \(j\) 个 token 的 <strong>logit</strong>——它只是模型打出的原始分数，可正可负，也不加和为 1。要把它变成概率分布，标准做法是套一层带温度的 softmax：</p>
 $$p_j=\frac{e^{z_j/\htmlData{symbol=temperature}{\tau}}}{\sum_{k=1}^{V}e^{z_k/\tau}}.$$
-<p>这里 \(\tau&gt;0\) 是采样温度。温度越小，分数差异越突出；温度越大，分布越平。数值实现先减去最大的 logit，利用 \(e^{(z_j-m)/\tau}\) 计算，避免很大的指数溢出。减去相同常数会同时改变分子和分母，最终概率保持一致。</p>
-<figure class="article-figure" id="distribution-demo"><h3>三项分数怎样变成概率</h3><p>三个候选的 logits 固定为 2、1、0。条形长度表示概率，横向满格为 100%。</p><label>温度 <input id="temperature" type="range" min="0.2" max="2" step="0.1" value="1"><output id="temperature-value">1.0</output></label><div id="prob-bars" class="figure-bars"></div><div class="figure-metric" id="prob-result"></div><figcaption>采样将这三个概率分配到区间 [0,1)。随机数落在哪一段，就选择对应 token。</figcaption></figure>
-<p>当 logits 是 \([2,1,0]\)、温度为 1 时，概率约为 \([0.665,0.245,0.090]\)。贪心解码每次选择分数最大的候选；随机采样按照概率抽取，因而相同输入可能产生不同结果。Top-k 保留分数最高的 k 项，top-p 保留累积概率达到阈值的最小候选集合，保留后再重新归一化。</p>
+<p>其中的 \(\tau&gt;0\) 是采样温度，用来控制分布的“陡峭程度”：\(\tau\) 越小，高分和低分拉得越开，概率几乎全压在头号候选上；\(\tau\) 越大，分布越平，冷门 token 也有机会露面。写代码时还有个必须做的数值处理：先找出最大分数 \(m=\max_k z_k\)，把所有 logit 都减去 \(m\) 再算 \(e^{(z_j-m)/\tau}\)。分子分母同时乘了 \(e^{-m/\tau}\)，结果一丝不变，却能避免指数项直接溢出成 <code>inf</code>。</p>
+<figure class="article-figure" id="distribution-demo"><h3>三项分数怎样变成概率</h3><p>三个候选的 logits 固定为 2、1、0，拖动滑块看温度怎样拉平或拉尖概率分布。</p><label>温度 <input id="temperature" type="range" min="0.2" max="2" step="0.1" value="1"><output id="temperature-value">1.0</output></label><div id="prob-bars" class="figure-bars"></div><div class="figure-metric" id="prob-result"></div><figcaption>真正采样时，这三个概率会把区间 [0, 1) 切成三段，抽一个均匀随机数，落在哪段就选哪个 token。</figcaption></figure>
+<p>就拿图里 \([2,1,0]\) 这组分数来说，\(\tau=1\) 时算出的概率大约是 \([0.665,0.245,0.090]\)。拿到分布之后，怎么拍板选出下一个 token，全看解码策略：<strong>贪心解码</strong>最直接，每步只挑分数最高的那一个，结果完全确定；<strong>随机采样</strong>则老老实实按概率抽签，所以同一句提示跑两次，可能走出完全不同的下文。线上通常还会多加一道裁剪——<strong>top-\(k\)</strong> 只留下分数排前 \(k\) 的候选，<strong>top-\(p\)</strong> 则按概率从高到低累加，凑够阈值 \(p\) 就截断，把尾巴上那些概率极低、容易把句子带歪的候选踢掉，剩下的重新归一化后再抽。</p>
 <h2 id="loop">一枚输出怎样进入下一轮</h2>
-<p>第一次前向读入完整 prompt，这一步叫 prefill。最后一个有效位置的 logits 用来选择第一个输出。后续 decode 每轮输入刚刚选出的 token，并读取之前保存的 <a href="/posts/kv-cache/">KV cache</a>。它为这个输入计算各层的 K/V，追加到历史，再产生下一枚输出的 logits。</p>
+<p>整个生成循环分成两段。第一轮把整段 prompt 一次性送进前向，这一步叫 <strong>prefill</strong>：模型把 prompt 每个位置的 K/V 写进 <a href="/posts/kv-cache/">KV cache</a>，再用最后一个有效位置的 logits 挑出第一枚输出。从下一轮开始进入 <strong>decode</strong>，每次不再重算整段历史，而是只喂刚刚生成的那一枚 token，让它去读前面攒好的 KV cache，同时把自己的 K/V 追加到缓存末尾，再吐出下一轮的 logits。</p>
 <figure class="article-figure" id="generation-demo"><h3>输入、缓存与输出的交接</h3><div class="diagram-row" id="token-row"></div><div class="state-grid"><div>本轮输入<b id="input-state"></b></div><div>缓存位置数<b id="cache-state"></b></div><div>刚选出的输出<b id="output-state"></b></div></div></figure>
-<p>假设 prompt 含 3 个 token，最终生成 2 个 token，并在选出第二个输出后立即停止。真正进入模型的输入共有 \(3+2-1=4\) 个位置：三个 prompt，加第一个输出。最后一个输出已经交给用户，下一轮前向尚未开始，因此它还没有对应的 K/V。这个边界关系会影响缓存复用、计时和流式服务的状态提交。</p>
+<p>跟着上面的步进图走一遍，能看清一个容易算错的<strong>差一（off-by-one）边界</strong>：假如 prompt 有 3 个 token，生成 2 个 token 后立刻停下，真正走过前向的其实只有 \(3+2-1=4\) 个位置——3 个 prompt 加上第 1 个输出。第 2 个输出一抽出来就交给用户、循环随即跳出，它根本没进过下一轮前向，所以缓存里还没有它的 K/V。做多轮对话的缓存复用或精确统计前向步数时，这 1 个位置的差值一定得对齐，不然就会漏算或错位。</p>
 <pre><code>cache = empty_cache()
 logits, cache = forward(prompt_ids, cache)
 for step in range(max_new_tokens):
@@ -77,16 +77,16 @@ for step in range(max_new_tokens):
     if next_id == eos_id or step + 1 == max_new_tokens:
         break
     logits, cache = forward([next_id], cache)</code></pre>
-<p>EOS 是模型词表中的结束标记。应用还可以设置最大新增 token 数和字符串停止条件。流式输出通常逐步把 token 解码成文本；字节级 tokenizer 的一个字符可能跨多个 token，因此解码器应维护未完成的字节序列，等片段完整后再显示。</p>
+<p>循环什么时候停，代码里写得很直白：要么模型自己抽中了词表里的结束标记 <code>eos_id</code>，要么撞上了 <code>max_new_tokens</code> 上限；工程里通常还会再加一层字符串停止词，碰到特定分隔符就截断。至于把每步 <code>yield</code> 出来的 token 实时推给前端，也有个小细节：字节级 tokenizer 经常把一个中文字符拆成两三个 token，不能每来一个编号就孤立地 decode，否则界面上会先闪出乱码占位符，必须由流式解码器把没拼完的字节暂存下来，等凑成完整字符再吐给屏幕。</p>
 <h2 id="engineering">单条生成正常，组 batch 后为什么变了</h2>
-<p>一个常见入口是 padding。很多 decoder-only 生成循环直接取 <code>logits[:, -1, :]</code>。两条 prompt 长度不同时，右填充会让短请求的最后一列落在 padding 上。Attention mask 控制可读取的 key，却不会替应用把最后一列换成“最后一个有效 query”。这种循环适合左填充；自己实现批处理时，也可以按各请求的有效长度显式 gather logits。</p>
-<p>排查时先固定采样策略，用贪心解码比较“单独运行”和“与长请求组成 batch”的第一步 logits。再核对有效 token 的 position ids、attention mask 和最后有效位置。只比较最终字符串容易被一次早期采样差异掩盖；逐步比较 logits 能找到最早发生分歧的位置。</p>
-<p>遇到乱码、空输出或 token 数异常少，先独立检查 tokenizer 的 encode/decode 往返。记录模型 revision、tokenizer revision、chat template，以及特殊 token 的编号。这样能把输入组织问题和模型前向问题分开复现。生成速度则分别记录 prefill、每次 decode 和文本解码的用时，服务端还需要加上排队和网络时间。</p>
+<p>单条请求跑得好好的，一拼成 batch 输出就跑偏，十有八九是 <strong>padding</strong> 惹的祸。不少 decoder-only 的生成循环图省事，prefill 之后直接取 <code>logits[:, -1, :]</code> 当下一步的预测分数。可当一个 batch 里两条 prompt 一长一短，如果你在短请求右边补 pad，它的最后一列就不再是最后一个真实 token，而是 pad 位置。Attention mask 只能拦住别去注意 pad 对应的 key，却不会自动帮你把切片位置移回“最后一个有效 query”。所以只要循环是按末列取 logits，decoder-only 批处理就得用<strong>左填充</strong>；反过来，如果你想保留右填充，就别偷懒切片，按每条请求各自的有效长度显式 gather 对应位置的 logits。</p>
+<p>真撞上 batch 结果和单条对不上，别盯着最终生成的文本肉眼比对——只要第一步采样差了一点，后面的句子就会一路分叉，根本看不出问题出在哪。干脆先把随机性关掉，切到贪心解码，把同一条短请求“单独跑”和“跟长请求拼 batch 跑”的第一步 logits 拉出来逐元素对比。只要这里已经出现偏差，顺手核对三样东西基本就能定位：有效 token 的 <code>position_ids</code> 有没有被 pad 顶偏、attention mask 遮得对不对，以及取 logits 的下标是不是落在了最后一个有效位置上。</p>
+<p>还有一类问题看着像模型坏了——比如吐出乱码、直接返回空串，或者刚说两句就提前结束——往往根本还没到前向计算，输入层就已经错位了。排查时先跳过模型，单独跑一遍 tokenizer 的 encode 再 decode 往返，顺便把模型和 tokenizer 的 revision、实际生效的 chat template，以及 BOS/EOS/PAD 这几个特殊 token 的编号都打出来核对一遍。先把输入组织和模型推理切开验证，省得在权重和算子里白忙活半天。</p>
 <h2 id="exercises">练习</h2>
-<div class="article-exercise"><h3>1. 手算一次采样</h3><p>概率为 [0.665, 0.245, 0.090]，按顺序对应晴、雨、雪。均匀随机数为 0.80，选哪一个？</p><details><summary>展开解答</summary><p>累计区间为 [0,0.665)、[0.665,0.910)、[0.910,1)。0.80 落在第二段，因此选雨。重复大量独立采样后，各候选频率会接近给定概率。</p></details></div>
-<div class="article-exercise"><h3>2. 缓存里有几个位置？</h3><p>Prompt 长度为 8，生成 5 枚 token 后立即结束。每层已有多少个缓存位置？</p><details><summary>展开解答</summary><p>共有 8+5−1=12 个位置完成前向。最后一枚输出留在采样结果中；若下一轮聊天要继续复用缓存，需要把它作为尚未消费的输入接上。</p></details></div>
-<div class="article-exercise"><h3>3. 找出 batch 的错误位置</h3><p>短请求有效长度为 3，右填充到 5，代码读取第 4 列 logits。怎样构造最小修复和验证？</p><details><summary>展开解答</summary><p>读取零基索引 2 对应的 logits；或者为采用末列读取的生成循环使用左填充。固定位置与 mask 后，比较该行与单条无 padding 运行的末行 logits，再比较第一个贪心 token。</p></details></div>
-<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://huggingface.co/docs/transformers/llm_tutorial">Transformers：LLM generation tutorial</a>，生成流程、padding 与聊天模板。</li><li><a href="https://huggingface.co/docs/transformers/chat_templating">Transformers chat templates</a>：角色消息、特殊 token 与生成提示。</li><li><a href="/posts/sampling-structured-decoding/">采样器与结构化解码</a>，进一步实现候选过滤、随机采样和语法约束。</li></ul>
+<div class="article-exercise"><h3>1. 手算一次采样</h3><p>三个候选“晴”“雨”“雪”的概率分别是 [0.665, 0.245, 0.090]。如果抽到的均匀随机数是 0.80，会选哪一个？</p><details><summary>展开解答</summary><p>把概率累加，对应的区间分别是 [0, 0.665)、[0.665, 0.910) 和 [0.910, 1)。0.80 落在第二段，所以选中“雨”。</p></details></div>
+<div class="article-exercise"><h3>2. 缓存里有几个位置？</h3><p>Prompt 长度为 8，生成 5 枚 token 后立刻停下，此时每层 KV cache 里有多少个位置？</p><details><summary>展开解答</summary><p>一共只有 8 + 5 − 1 = 12 个位置走过前向，所以每层缓存里是 12 个位置。第 5 枚输出刚采样出来循环就停了，还没进过模型；如果下一轮对话要继续复用这份缓存，得先把这枚尚未消费的 token 补送进前向。</p></details></div>
+<div class="article-exercise"><h3>3. 找出 batch 的错误位置</h3><p>短请求有效长度为 3，右填充到 5，代码仍然按 <code>logits[:, -1, :]</code> 取了末尾下标 4 这一列。最小修复和验证怎么做？</p><details><summary>展开解答</summary><p>最直接的改法是按有效长度显式取下标 2 对应的 logits；如果不想改末列切片的循环逻辑，就把批处理改成左填充（同时确保有效 token 的 <code>position_ids</code> 仍从 0 开始）。验证时切到贪心解码，把这一行的 logits 跟该请求单独无 padding 运行的末行 logits 逐项比对，再确认首个贪心 token 完全一致。</p></details></div>
+<h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://huggingface.co/docs/transformers/llm_tutorial">Transformers：LLM generation tutorial</a>：生成流程、padding 与聊天模板。</li><li><a href="https://huggingface.co/docs/transformers/chat_templating">Transformers chat templates</a>：角色消息、特殊 token 与生成提示。</li><li><a href="/posts/sampling-structured-decoding/">采样器与结构化解码</a>：进一步实现候选过滤、随机采样和语法约束。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
 <script type="application/json" id="math-definitions">{"global": {"temperature": {"label": "τ · 采样温度", "description": "词表 softmax 前用于缩放 logits 的正数；越小，概率越集中。", "unit": ""}}}</script>
@@ -100,5 +100,5 @@ for step in range(max_new_tokens):
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>

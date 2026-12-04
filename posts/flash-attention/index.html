@@ -52,25 +52,26 @@
 </style></head><body>
 <header class="site-header wrap"><a class="site-logo" href="/"><span class="dot"></span>Zunzhe Zhang</a><nav class="site-nav"><a href="/">Home</a><a href="/papers/">Papers</a><a href="/blog/" aria-current="page">Blog</a></nav></header>
 <main class="wrap"><header class="post-header"><h1>FlashAttention 1、2、3</h1><div class="post-meta"><span class="kind interactive">交互</span><time datetime="2026-10-20">2026-10-20</time><span>更新于 2026-10-22</span></div></header>
-<nav class="series" data-series="systems"></nav><article class="prose"><p>Attention 的计算量随序列长度平方增长，但显存里最昂贵的对象往往是那张同样按平方增长的分数矩阵。FlashAttention 把计算拆成能放进片上存储的小块，一边读取 Q/K/V，一边更新输出，从而减少大中间结果在 HBM 与计算单元之间的往返。</p>
-<p>三代实现沿着同一条数学基础继续优化：第一代解决中间结果的 IO，第二代改善 GPU 工作划分，第三代进一步利用 Hopper 的异步搬运、矩阵乘和低精度硬件。理解这些层次，就能判断某个形状为什么受益，以及哪种瓶颈仍留在整层模型里。</p>
+<nav class="series" data-series="systems"></nav><article class="prose"><p>聊起 attention 的开销，大家最先想到的是计算量按序列长度平方增长。但在 GPU 上，先卡脖子的往往不是算力，而是那张同样按平方膨胀的 \(N\times N\) 注意力分数矩阵——算完写回 HBM、softmax 再读出来写回去、最后乘 \(V\) 还要再读一遍，大把时间全耗在搬数据上。FlashAttention 的思路其实很直接：把 \(Q, K, V\) 切成能塞进片上存储的小块，边读边算、边算边更新输出，根本不让这张大矩阵落地到 HBM。</p>
+<p>三代 FlashAttention 的数学底座没变，干的是三层递进的工程活：FA1 消掉大中间矩阵的 HBM 往返，FA2 把 GPU 的并行划分和寄存器分工理顺，FA3 则压榨 Hopper 的异步搬运、异步矩阵乘和 FP8 吞吐。下面从 IO 账本开始，一路拆到三代演进和线上排查。</p>
 <nav class="toc" aria-label="文章目录"><b>目录</b><ol><li><a href="#io">大矩阵搬运怎样成为开销</a></li><li><a href="#online">在线 softmax 保存三个量</a></li><li><a href="#mask">Mask 怎样进入分块计算</a></li><li><a href="#backward">反向传播怎样重建需要的概率</a></li><li><a href="#resources">Tile 大小受哪些资源约束</a></li><li><a href="#generations">从 FA1 到 FA2、FA3</a></li><li><a href="#engineering">实际调用怎样测到正确的收益</a></li><li><a href="#exercises">计算与实现练习</a></li><li><a href="#lab">前向、反向与差分互相对答案</a></li><li><a href="#references">参考与延伸阅读</a></li></ol></nav>
 <h2 id="io">大矩阵搬运怎样成为开销</h2>
-<p>对一个头，设 \(Q,K\in\mathbb R^{N\times d}\)、\(V\in\mathbb R^{N\times d_v}\)。标准 attention 为：</p>
+<p>先看单个注意力头：设 \(Q,K\in\mathbb R^{N\times d}\)，\(V\in\mathbb R^{N\times d_v}\)，其中 \(N\) 是序列长度，\(d\) 和 \(d_v\) 分别是 query/key 与 value 的每头维度。标准 attention 分三步算：</p>
 $$S=\frac{QK^\top}{\sqrt d},\qquad P=\operatorname{softmax}(S),\qquad O=PV.$$
-<p>\(N\) 是序列长度，\(d\) 是 query/key 每头维度，\(d_v\) 是 value 每头维度。朴素分阶段实现先写出分数 S，softmax 读取 S 并写出 P，矩阵乘再读取 P。若 \(N=16384\)、中间矩阵使用 2 B 元素，一张矩阵占 512 MiB；这两次写和两次读合计约 2 GiB/头。</p>
-<p>最终需要的是 \(N\times d_v\) 的输出。把 Q 保留一小块，依次扫描 K/V 块，只保留当前输出的部分和，就能缩短这些大中间结果的生命周期。关键问题变成：尚未看到所有分数时，怎样正确进行 softmax？</p>
+<p>按这三个式子一步步写 kernel，数据会在 HBM 里来回折腾四趟：先算 \(QK^\top\) 把分数矩阵 \(S\) 写回 HBM，softmax 读出 \(S\) 算完概率 \(P\) 再写回去，最后做 \(PV\) 时还得把 \(P\) 读出来。算一笔账就明白有多夸张：如果 \(N=16384\)、用 2 字节精度存中间矩阵，单是 \(S\) 这一张矩阵就占 \(512\text{ MiB}\)，两写两读加起来，光一个头就要在 HBM 上搬约 \(2\text{ GiB}\) 数据。</p>
+<p>可我们最终要的只是 \(N\times d_v\) 的输出 \(O\)（哪怕 \(d_v=128\)，也才 \(4\text{ MiB}\)），中间的 \(S\) 和 \(P\) 根本没必要落地到显存。如果每次只在片上留一小块 \(Q\)，顺次扫过一块块 \(K,V\)，在片上直接把分数算出来并累加到输出上，\(S\) 和 \(P\) 就只作为小块短暂停留在 SRAM 和寄存器里。剩下的唯一难题是：还没扫完一整行分数，softmax 怎么提前算？</p>
 <h2 id="online">在线 softmax 保存三个量</h2>
-<p>先看一个 query 对应的一行分数 \(s_j\)。已经扫描的部分用三个量概括：最大值 \(m\)，指数和 \(\ell=\sum_j e^{s_j-m}\)，加权分子 \(u=\sum_j e^{s_j-m}v_j\)。输出是 \(u/\ell\)。其中 \(u\) 是 \(d_v\) 维向量，\(m,\ell\) 是标量。</p>
-<p>读取新块后，新最大值为 \(m'=\max(m,\max s_{new})\)。旧指数需要统一换到新尺度，乘上 \(\alpha=e^{m-m'}\)，然后加入新块：</p>
-$$\ell'=e^{m-m'}\ell+\sum_{j\in new}e^{s_j-m'},\qquad u'=e^{m-m'}u+\sum_{j\in new}e^{s_j-m'}v_j.$$
-<p>分子和分母一起重新定标，保持最终加权平均一致。所有块处理完后只除一次；整个过程中始终保留有限大小的状态。</p>
-<figure class="article-figure" id="online-demo"><h3>两个块怎样合成输出 6</h3><p>分数为 [0, ln 2, ln 3, ln 4]，values 为 [2,4,6,8]。前两项属于块 A，后两项属于块 B。表格显示当前最大值尺度下的指数和与加权分子。</p><table><thead><tr><th>状态</th><th>最大值 m</th><th>指数和 ℓ</th><th>分子 u</th></tr></thead><tbody id="online-rows"></tbody></table><div class="figure-metric" id="online-output"></div></figure>
-<p>块 A 的状态是 \((\ln2,1.5,5)\)，块 B 是 \((\ln4,1.75,12.5)\)。合并时，块 A 换到最大值 \(\ln4\) 的尺度，两项都乘以 \(e^{\ln2-\ln4}=1/2\)。最终 \(\ell=0.75+1.75=2.5\)，\(u=2.5+12.5=15\)，所以输出为 6。</p>
-<p>若先把两个块分别归一化，再直接平均局部输出，会丢失每块的指数质量。正确的合并必须携带最大值与未归一化的分子、分母。<a href="/posts/paged-attention/">PagedAttention</a>跨物理页读取时也可以利用同一个恒等式。</p>
+<p>数值稳定的 softmax 要先减去整行的最大值再取指数，否则很容易溢出。问题在于分块扫描时，一开始并不知道整行的最大值是多少。解决办法是先拿「目前见过的最大值」凑合，等遇到更大的分数再把旧账按比例缩回来。</p>
+<p>具体来说，盯住某一个 query 对应的一行分数 \(s_j\)，扫完前面若干块后，只需要留三个状态量：当前最大值 \(m\)、在这个尺度下的指数和 \(\ell=\sum_j e^{s_j-m}\)，以及未归一化的加权输出 \(u=\sum_j e^{s_j-m}v_j\)。其中 \(m,\ell\) 是标量，\(u\) 是 \(d_v\) 维向量，随时要输出的话就是 \(u/\ell\)。</p>
+<p>新一块 \(K,V\) 进来后，先更新最大值 \(m'=\max(m,\max s_{\text{new}})\)。因为基准从 \(m\) 抬高到了 \(m'\)，之前算过的所有指数项都等价于多乘了一个公因子 \(\alpha=e^{m-m'}\le 1\)，直接把它乘到旧的 \(\ell\) 和 \(u\) 上，再加上新块的贡献就行：</p>
+$$\ell'=e^{m-m'}\ell+\sum_{j\in \text{new}}e^{s_j-m'},\qquad u'=e^{m-m'}u+\sum_{j\in \text{new}}e^{s_j-m'}v_j.$$
+<p>分子分母同步缩放，最终的比值不会变，而且全程只需要保存固定大小的三个量，等所有块都扫完再统一除一次 \(\ell\)。</p>
+<figure class="article-figure" id="online-demo"><h3>两个块怎样合成输出 6</h3><p>设四项分数为 \([0, \ln 2, \ln 3, \ln 4]\)，对应 value 为 \([2, 4, 6, 8]\)，前两项在块 A，后两项在块 B。下表展示每一步在当前最大值尺度下的指数和与加权分子。</p><table><thead><tr><th>状态</th><th>最大值 m</th><th>指数和 ℓ</th><th>分子 u</th></tr></thead><tbody id="online-rows"></tbody></table><div class="figure-metric" id="online-output"></div></figure>
+<p>拿上面的小例子走一遍：块 A 扫完后的状态是 \((\ln 2, 1.5, 5)\)，块 B 是 \((\ln 4, 1.75, 12.5)\)。合并时以 \(\ln 4\) 为共同基准，把块 A 的 \(\ell\) 和 \(u\) 都乘以 \(e^{\ln 2-\ln 4}=1/2\)，得到 \(\ell=0.75+1.75=2.5\)、\(u=2.5+12.5=15\)，相除正好是 \(6\)。</p>
+<p>注意千万不能把两块各自先除成局部输出，再直接拿两个局部输出求平均——那样会丢掉每一块在总分母里占了多大比重。正确的合并必须带着最大值和未归一化的分母、分子一起走；后面看 <a href="/posts/paged-attention/">PagedAttention</a> 跨物理页汇总结果时，用的也是同一个恒等式。</p>
 <h2 id="mask">Mask 怎样进入分块计算</h2>
-<p>Mask 在取块最大值之前作用于分数。因果模型的条件是 key 的逻辑位置不超过 query 的逻辑位置；最后一个不满块还要检查实际长度。整块都无效时直接跳过更新，避免计算无意义的 \(-\infty-(-\infty)\)。整行无有效位置时，调用方和 kernel 需要约定返回值。</p>
-<p>非方形 attention 特别值得测试：已有 3 个历史位置，本次新增 2 个 query，总 key 长度为 5，正确可见行分别是 [1,1,1,1,0] 和 [1,1,1,1,1]。FlashAttention 2.1 起，非方形 causal mask 采用右下对齐；调用其他接口时应按它的具体对齐约定构造逻辑位置 mask。</p>
+<p>分块实现里，mask 必须在取块内最大值之前盖到分数上（把无效位置置为 \(-\infty\)），否则被遮住的极大值会污染当前最大值 \(m\)。因果注意力要求 key 的逻辑位置不超过 query 的逻辑位置，序列末尾凑不满一个 tile 的残块还要额外拦住越界下标。更顺手的一点是：如果一整块都在因果对角线右上角、全部无效，直接跳过整块更新——既省算力，也顺便避开了 \(-\infty-(-\infty)\) 冒出 NaN 的坑（同理，如果一整行都没有任何有效 key，kernel 必须显式把输出清零，不能直接拿 \(0/0\) 去除）。</p>
+<p>工程上最容易踩坑的是<strong>非方形 attention</strong>（比如带 KV cache 的增量 prefill）。假设缓存里已有 3 个历史 token，这次新进来 2 个 query，总 key 长度是 5；这两个 query 对应的逻辑位置分别是 3 和 4，所以正确的可见掩码应当是 <code>[1,1,1,1,0]</code> 和 <code>[1,1,1,1,1]</code>，也就是按<strong>右下角对齐</strong>。FlashAttention 从 2.1 开始把非方形 <code>causal</code> 默认改成右下对齐，但不同框架和版本的默认对齐方式并不统一，拿不准时最稳妥的做法是自己按逻辑位置构造显式 mask：</p>
 <pre><code># Q: [B, H, 2, d]；K/V 含 3 个历史位置和 2 个新增位置
 q_pos = torch.arange(3, 5, device=q.device)
 k_pos = torch.arange(5, device=q.device)
@@ -78,37 +79,45 @@ allowed = k_pos[None, :] &lt;= q_pos[:, None]
 out = torch.nn.functional.scaled_dot_product_attention(
     q, k, v, attn_mask=allowed, dropout_p=0.0, is_causal=False
 )</code></pre>
-<p>这里布尔 mask 的 True 表示允许参与计算。这个小张量适合先与手写 dense 参考对照；生产中的规则可以交给支持对应语义的 fused backend。更多缓存坐标检查见 <a href="/posts/kv-cache/#positions">KV cache 的位置与 mask</a>。</p>
+<p>注意在 PyTorch 的布尔 <code>attn_mask</code> 里，<code>True</code> 表示允许参与注意力计算（有些库反过来用 <code>True</code> 表示遮蔽）。关于增量缓存的坐标与 mask 细节，可以参考 <a href="/posts/kv-cache/#positions">KV cache 的位置与 mask</a>。</p>
 <h2 id="backward">反向传播怎样重建需要的概率</h2>
-<p>前向保留输出 O 和每行 log-sum-exp：\(\mathrm{LSE}_i=m_i+\log\ell_i\)。反向需要某个概率 tile 时，重新计算分数，然后恢复 \(P_{ij}=e^{S_{ij}-\mathrm{LSE}_i}\)。这样用重算换掉整张 P 的存储。</p>
-<p>设输出梯度为 \(G=\partial\mathcal L/\partial O\)。首先 \(dV=P^\top G\)，而 \(dP=GV^\top\)。Softmax 的每行梯度为：</p>
-$$dS_{ij}=P_{ij}\left(dP_{ij}-D_i\right),\qquad D_i=\sum_jP_{ij}dP_{ij}=\sum_c O_{ic}G_{ic}.$$
-<p>最后一个等式让公共项 D 直接由输出与输出梯度计算。随后 \(dQ=dSK/\sqrt d\)，\(dK=dS^\top Q/\sqrt d\)。Mask 对应的概率为 0，相关梯度贡献也为 0。检查时可以验证每行 dS 的和接近 0，再用有限差分独立核对 dQ、dK、dV。</p>
+<p>标准反向传播要用到整个 \(N\times N\) 的概率矩阵 \(P\)，如果前向为了省事把它存下来，前面省掉的显存和 IO 就全白费了。FlashAttention 的做法是<strong>用重算换显存</strong>：前向除了输出 \(O\)，每行只多存一个标量 \(\mathrm{LSE}_i=m_i+\log\ell_i\)（占 \(O(N)\) 空间）。反向扫到某个 tile 时，在片上重新算一遍分数 \(S_{ij}\)，立刻就能把概率还原出来：</p>
+$$P_{ij}=\frac{e^{S_{ij}-m_i}}{\ell_i}=e^{S_{ij}-\mathrm{LSE}_i}.$$
+<p>记上游传回来的输出梯度为 \(G=\partial\mathcal L/\partial O\)。从 \(O=PV\) 直接求导，得到 \(dV=P^\top G\) 和 \(dP=GV^\top\)。再往前穿过 softmax，第 \(i\) 行的分数梯度为：</p>
+$$dS_{ij}=P_{ij}\left(dP_{ij}-D_i\right),\qquad D_i=\sum_j P_{ij}\,dP_{ij}.$$
+<p>这里藏着一个非常关键的化简。如果按定义算 \(D_i\)，必须先把整行 \(dP_{ij}\) 全扫完才能开始算 \(dS_{ij}\)，分块流水会被打断。但把 \(dP_{ij}=\sum_c G_{ic}V_{jc}\) 代进去换一下求和顺序：</p>
+$$D_i=\sum_j P_{ij}\sum_c G_{ic}V_{jc}=\sum_c G_{ic}\sum_j P_{ij}V_{jc}=\sum_c O_{ic}G_{ic}.$$
+<p>\(D_i\) 根本不依赖 \(P\)，直接拿前向存好的输出 \(O\) 和梯度 \(G\) 做个逐行点积就能提前算好。进分块循环之后，每一块拿到 \(S_{ij}\) 和还原出的 \(P_{ij}\)，就能顺手把 \(dV\)、\(dS\) 以及最后一步的 \(dQ=dS\,K/\sqrt d\)、\(dK=dS^\top Q/\sqrt d\) 一次推进完。</p>
+<p>被 mask 掉的位置概率 \(P_{ij}=0\)，对 \(dS\) 和 \(dV\) 的贡献自然都是 0。写完反向 kernel 做自检时，一个很好用的局部不变式是每一行 \(\sum_j dS_{ij}\) 都应当约等于 0（因为 \(D_i\) 正好抵消了加权和），再拿小规模输入跑有限差分去对齐 \(dQ, dK, dV\)。</p>
 <h2 id="resources">Tile 大小受哪些资源约束</h2>
-<p>更大的 tile 能复用更多数据，也会占用更多片上资源。以 \(B_q=B_k=64,d=d_v=128\) 为例，BF16 的 Q、K、V 三块共 48 KiB；FP32 输出累加器含 \(64\times128\) 个元素，占 32 KiB。Score tile、softmax 状态和双缓冲还会增加资源需求。实际实现把这些对象分布到寄存器与 shared memory，生命周期也可以重叠。</p>
-<p>把 \(B_q\) 加倍，输出累加器与 Q 块随之加倍，可能降低每个 SM 同时驻留的 block 数。若寄存器不足产生 spill，部分中间值会重新进入显存路径。选 tile 时应同时看运行时间、寄存器数量、shared memory 用量与活跃 block 数。</p>
-<p>GQA 会进一步影响 tile 组织。多个 query 头共享一个 KV 头，若同一份 K/V 被加载后服务整组 query，就能提高每字节完成的计算量。若实现把 K/V 显式复制成 query 头数再执行，额外的写入与读取会改变带宽账本。可以从缓存实际 shape、临时张量与 profiler 的内存流量检查这一步，并分别测试不同的 query/KV 头比例。</p>
-<p>很长历史的 decode 还可能把 key 维拆成多个独立任务，各自计算部分最大值、指数和与输出分子，再进行一次稳定合并。这增加了并行度，也增加部分结果写回和合并开销。历史较短时，单个任务可能已经足够；历史变长后，split-KV 才更容易覆盖 GPU 的计算资源。选择阈值应同时考虑 batch、头数和每行历史长度。</p>
+<p>分块越大，每从 HBM 搬一次数据就能做越多乘加，算术强度越高；但片上的 shared memory 和寄存器就那么大，tile 撑大了很快就会撞墙。算一笔具体的容量账：取 \(B_q=B_k=64\)、\(d=d_v=128\)，BF16 下的 \(Q, K, V\) 三个块各占 \(16\text{ KiB}\)，合起来就是 \(48\text{ KiB}\)；为了保证累加精度，输出累加器 \(O\) 通常用 FP32 存，\(64\times 128\) 个元素又要吃掉 \(32\text{ KiB}\)。这还没算中间的分数 tile、softmax 状态，以及为了掩盖延迟多留出来的双缓冲或环形缓冲。实际 kernel 会把这些数据拆开放在寄存器和 shared memory 里，并复用不再重叠的生命周期，但总账躲不掉。</p>
+<p>如果强行把 \(B_q\) 翻倍，\(Q\) 块和 FP32 输出累加器都会跟着翻倍：轻则每个 SM 能同时驻留的 thread block 变少、occupancy 掉下来，重则寄存器不够用触发 register spill——编译器被迫把中间结果溢写回本地显存，原本为了躲 HBM 做的分块反而把数据又送回了显存路径。</p>
+<p><strong>GQA</strong>（Grouped-Query Attention）也会直接改写 tile 的组织方式。在 GQA 里，一组多个 query 头共享同一个 KV 头：如果 kernel 把这一组 query 头打包放进同一个 tile，就能把一份 \(K, V\) 从 HBM 读进来一次、服务整组 query，算术强度直接乘上分组倍数。反过来，如果图省事在调 kernel 前先用 <code>repeat_interleave</code> 把 KV 显式复制成和 Q 一样的头数，既多出一份显存写读，又把 GQA 省带宽的红利丢得一干二净——看一眼 profiler 里的实际流量和中间张量就能抓出这类退化。</p>
+<p>到了超长上下文的 <strong>decode</strong> 阶段，瓶颈又会换个方向。此时每个请求每次只生成 1 个 query，单按 batch 和头数切任务根本喂不饱整张卡的 SM。常见解法是 <strong>split-KV</strong>（如 FlashDecoding）：沿 key 维度把长历史切成几段，分给不同 block 并行跑，各自算出局部的最大值、指数和与未归一化输出，最后再起一个小 kernel 按前面在线 softmax 的合并公式汇总一次。代价是多了一次部分结果的写回和归约，所以只有当 batch 偏小、历史很长、单靠原生并行度打不满 SM 时，拆 KV 才划算。</p>
 <h2 id="generations">从 FA1 到 FA2、FA3</h2>
-<p>FA1 的核心收益是分块融合与在线归一化。FA2 继续减少非矩阵乘开销，并沿 query 序列划分更多独立任务。例如 batch=1、8 个头、长度 4096、query tile=128，可以形成 \(1\times8\times32=256\) 个 query 任务。更多任务有助于覆盖多个 SM，warp 之间按 Q 行分工还能减少共享输出的归约。</p>
-<p>FA3 面向 Hopper 的异步执行能力。TMA 把 K/V 从 HBM 搬进 shared memory，WGMMA 把矩阵乘交给 Tensor Core；softmax 的归约、缩放与指数则使用普通计算单元和特殊函数单元。异步提交后，线程可以继续推进独立工作，因此三类操作有机会重叠。</p>
-<p>Producer 先等待某个输入缓冲可以复用，再发起 TMA；consumer 等待数据到齐后提交 WGMMA，并在相关矩阵乘消费完成后释放缓冲。这个“可覆盖 → 数据到齐 → 消费完成”的顺序保护每块 K/V。与此同时，一个 warp group 计算 softmax 时，另一个 warp group 可以执行矩阵乘；同一组内也能把不同 tile 的矩阵乘与 softmax 交错。保留更多未完成的累加器会增加寄存器压力，因此要一起核对 Tensor Core 利用率、同步等待和寄存器用量。</p>
-<figure class="article-figure" id="pipeline-demo"><h3>搬运与计算重叠能节省多少时间</h3><p>四个连续 tile；设每块搬运 4 个时间单位，计算 6 个时间单位。紫色表示计算，橙色表示搬运；横轴是累计时间，框内数字是 tile 编号。</p><label>每块搬运 <input id="load-time" type="range" min="1" max="10" value="4"><output id="load-value"></output></label><label>每块计算 <input id="compute-time" type="range" min="1" max="10" value="6"><output id="compute-value"></output></label><div class="figure-scroll"><svg id="pipeline-chart" style="min-width:560px" viewBox="0 0 620 220" role="img" aria-label="四个 tile 的串行与双缓冲时间线"></svg></div><div class="figure-metric" id="pipeline-result"></div></figure>
-<p>四块串行需要 \(4(4+6)=40\) 个单位；理想重叠需要首块的 \(4+6\)，再加三次 \(\max(4,6)\)，合计 28。这个模型保留启动与排空成本，适合解释短序列为什么难以达到稳态流水效率。</p>
-<p>FA3 的 FP8 路径进一步利用硬件吞吐。分块 scale 控制数值范围，异常值分散与较高精度的归一化状态帮助控制误差。FP16/BF16 路径与 FP8 路径应分别评估精度和吞吐，选择时同时确认 GPU 架构、头维度、前反向和 mask 的支持范围。</p>
+<p>FA1 靠分块融合与在线 softmax 砍掉了 HBM 往返，但它在 GPU 调度上留了两个短板：一是只按 <code>batch × heads</code> 划分 thread block，长序列小 batch 时根本铺不满整张卡；二是 block 内部把 \(K,V\) 拆给不同 warp，大家算完各自那段后还得通过 shared memory 做一次归约汇总。FA2 把这两处一起翻了过来：外层把 query 序列维也拆成并行任务——比如 <code>batch=1</code>、8 个头、长度 4096、\(B_q=128\)，瞬间就能拉出 \(1\times 8\times 32=256\) 个独立 block 铺满各个 SM；内层改按 \(Q\) 的行分给不同 warp，每个 warp 独占自己的输出行，彻底省掉 warp 间的输出归约，同时把非矩阵乘操作（比如循环里的反复重缩放）压到最少，让 Tensor Core 少空等。</p>
+<p>到了 Hopper 架构，FA3 开始直接吃硬件的异步能力。Hopper 上三类工作走的是不同的硬件单元：<strong>TMA</strong> 负责把 \(K,V\) 从 HBM 异步搬进 shared memory，<strong>WGMMA</strong> 把矩阵乘交给 Tensor Core，而 softmax 的归约、缩放和指数运算走的是普通 CUDA Core 和特殊函数单元（SFU）。把任务异步发射出去后，线程不必傻等上一条指令结束，搬运、矩阵乘和 softmax 就有机会并行重叠起来。</p>
+<p>具体落地靠的是 <strong>warp specialization</strong>（按角色分工）和环形缓冲：producer warp group 只管盯住哪个缓冲槽已经空出来，立刻发起 TMA 搬下一块 \(K,V\)；consumer warp group 等数据到齐后发射 WGMMA，等矩阵乘用完这块数据再发信号把槽位还给 producer。整条流水就靠「可覆盖 → 数据到齐 → 消费完成」这三步同步保护每一块 \(K,V\)。与此同时，两个 consumer warp group 可以打乒乓——一组在做 softmax 时，另一组正把 Tensor Core 跑满；甚至在同一个 warp group 里，也能把下一块的矩阵乘和上一块的 softmax 交错开。代价是同时挂在空中的未完成累加器变多，寄存器开销会明显往上走，流水深度最终还是卡在寄存器预算上。</p>
+<figure class="article-figure" id="pipeline-demo"><h3>搬运与计算重叠能节省多少时间</h3><p>以四个连续 tile 为例，默认每块搬运耗时 4、计算耗时 6。紫色是计算，橙色是搬运，横轴是累计时间，框内数字是 tile 编号。</p><label>每块搬运 <input id="load-time" type="range" min="1" max="10" value="4"><output id="load-value"></output></label><label>每块计算 <input id="compute-time" type="range" min="1" max="10" value="6"><output id="compute-value"></output></label><div class="figure-scroll"><svg id="pipeline-chart" style="min-width:560px" viewBox="0 0 620 220" role="img" aria-label="四个 tile 的串行与双缓冲时间线"></svg></div><div class="figure-metric" id="pipeline-result"></div></figure>
+<p>串行跑四块要花 \(4\times(4+6)=40\) 个时间单位；双缓冲理想重叠下，第一块必须先等搬运再算完（\(4+6\)），后面三块每块只需要卡在较慢的那一头，也就是 \(3\times\max(4,6)\)，总共只要 28 个单位。你可以拖动滑块看看两端没重叠上的部分：首块启动和尾块排空是躲不掉的固定成本，所以序列越短、tile 数越少，流水线能吃到的稳态加速就越打折扣。</p>
+<p>FA3 还引入了 FP8 路径，把 Hopper 上翻倍的 FP8 Tensor Core 吞吐利用起来。为了压住低精度误差，它用分块量化（block quantization）缩小数值动态范围，用正交随机变换（incoherent processing，例如 Hadamard 旋转）把集中在少数通道的离群值摊匀，同时把 softmax 与累加状态留在更高精度里。FP8 带来的算力红利很可观，不过精度敏感度和对 head dim、mask、反向的支持范围都比 BF16 窄，上线前需要按实际模型单独验证。</p>
 <h2 id="engineering">实际调用怎样测到正确的收益</h2>
-<p>先确认真正运行的 backend。高层 SDPA 接口会根据 dtype、形状、stride、mask 和设备选择实现。固定同一输入，比较数学参考与候选 fused kernel 的输出；再在 profiler 中记录 kernel 名称。执行路径明确后，先热身处理编译和初始化，再用 CUDA events 包住设备计算，批量重复后读取时间。</p>
-<p>小 batch decode 的 query 长度通常为 1，可并行的 query tile 很少，读取长 KV 可能主导时间。Prefill 有大量 query 行，矩阵乘效率更容易成为关键。测试矩阵应同时覆盖这两种场景、尾块长度、GQA 头比例和真实 head dim；把两者混成一个平均加速比，会掩盖部署中的主要负载。</p>
-<p>数值比较还要固定 dropout。推理路径显式使用 <code>dropout_p=0.0</code>；训练时保存或恢复一致的随机语义。不同融合与分块顺序带来浮点舍入差异，可以用绝对误差和相对误差容忍度检查；出现大幅漂移时，优先核对 mask、缩放因子、输入轴与累计精度。</p>
-<p>最后把 attention 的局部收益放回整层。若 attention 占整层时间 20%，即使它加速 2 倍，整层加速也只有 \(1/(0.8+0.2/2)\approx1.11\) 倍。把投影、MLP、通信和 CPU 调度分别计时，才能决定下一步优化应落在哪一段。</p>
-<p>可以把正确性测试做成有明确辨别力的输入。令被 mask 的 V 全部变成很大的数，有效输出应保持不变；令所有 logits 相等，输出应是可见 V 的平均值；把最后一个 key tile 切成不满块，检查尾部是否被意外纳入。再分别改变 block 大小与共同的 logit 偏移，归一化输出应在浮点容忍度内一致。这些测试比仅用一个随机张量更容易定位边界与归一化问题。</p>
-<p>训练反向还可以检查每个输入的梯度。用一个很小的注意力层定义标量损失，逐个扰动 Q/K/V 中的元素，比较中心差分与 fused backward。前向一致而 dQ/dK 偏差明显时，检查分数缩放和 mask；dV 偏差时检查概率恢复与块累加。小规模 FP64 参考帮助定位数学与索引，大规模低精度测试再衡量实际误差范围。</p>
+<p>拿 PyTorch 的高层 SDPA 做压测时，第一件事不是看耗时，而是<strong>确认底层到底跑了哪个 kernel</strong>。SDPA 会根据 dtype、头维度、张量 stride、mask 形式和显卡型号自动派发实现——传了一个带非标准形状的 <code>attn_mask</code>，或者张量没连续对齐，它可能悄悄回退到最慢的数学参考路径。先在 profiler 里盯住实际执行的 kernel 名称，确认走的是目标 fused 路径，再做几轮 warmup 避开首次编译与初始化抖动，最后用 CUDA events 而不是 CPU wall-clock 包住设备执行多次取中位数。</p>
+<p>测速时一定要把 <strong>prefill</strong> 和 <strong>decode</strong> 拆开看，千万别揉成一个平均加速比。Prefill 一次喂进大量 query 行，算力密集，拼的是 Tensor Core 利用率；而小 batch decode 的 query 长度只有 1，能切出来的 query tile 寥寥无几，耗时几乎全卡在把长 KV cache 从 HBM 搬出来上。两者的瓶颈完全相反，再加上非整除的尾块长度、真实 GQA 头比例和 head dim，测试矩阵要和线上流量对得上才有意义。</p>
+<p>算完单算子加速，记得套回整层算一笔 Amdahl 账：如果 attention 只占整层耗时的 20%，哪怕你把它加速 2 倍，整层也只快了 \(1/(0.8+0.2/2)\approx 1.11\) 倍。在短序列或中等长度下，线性投影、MLP、多卡通信甚至 CPU 发射开销往往才是大头。</p>
+<p>做<strong>正确性对齐</strong>时，光拿一个随机张量比误差常常漏掉边界 bug。首先推理验证必须显式关掉 dropout（<code>dropout_p=0.0</code>），训练对照则要对齐随机种子和 RNG 语义；不同分块顺序带来的浮点舍入差异属于正常现象，但如果误差突然飙升，优先查 mask 方向、\(1/\sqrt d\) 缩放、输入轴顺序和累加精度。排查边界条件时，几组有针对性的构造输入比纯随机张量好用得多：</p>
+<ul>
+  <li><strong>大数探针</strong>：把被 mask 遮住位置的 \(V\) 填成极大的数（比如 \(10^6\)），有效输出应当纹丝不动；只要 mask 漏了一个位置，输出立刻炸给你看。</li>
+  <li><strong>等分分数</strong>：让所有 logits 相等，输出必须严格等于所有可见 \(V\) 的算术平均。</li>
+  <li><strong>残块与不变性</strong>：把序列长度设成不能被 tile 大小整除的数，检查末尾越界元素有没有混进来；再分别改 block 大小、或者给整行 logits 加上同一个大常数，归一化输出都应该在浮点误差内保持不变。</li>
+</ul>
+<p>如果是自己写或改了反向 kernel，拿一个极小的 FP64 注意力层定个标量 loss，逐元素做中心差分去核对 \(dQ, dK, dV\) 是最硬的验证手段。排查也有固定套路：如果前向完全一致但 \(dQ, dK\) 偏了，八成是分数缩放或 mask 没对齐；如果 \(dV\) 偏了，重点盯紧概率 \(P\) 的重建和跨块累加。</p>
 <h2 id="exercises">计算与实现练习</h2>
-<div class="article-exercise"><h3>1. 合并两块 softmax</h3><p>A 的状态为 (ln2,1.5,5)，B 为 (ln4,1.75,12.5)。合并输出是多少？</p><details><summary>展开解答</summary><p>A 换到 ln4 的尺度，指数和与分子乘 1/2，得到 (ln4,0.75,2.5)。相加后为 (ln4,2.5,15)，输出 6。</p></details></div>
-<div class="article-exercise"><h3>2. 从概率计算分数梯度</h3><p>P=[0.25,0.75]，dP=[2,−1]。求 D 和 dS。</p><details><summary>展开解答</summary><p>D=0.25×2+0.75×(−1)=−0.25。dS=[0.25×2.25,0.75×(−0.75)]=[0.5625,−0.5625]，行和为 0。</p></details></div>
-<div class="article-exercise"><h3>3. 整层时间的上限</h3><p>整层原来 10 ms，其中 attention 2 ms。优化后 attention 为 0.8 ms，其余不变。整层加速多少？</p><details><summary>展开解答</summary><p>新时间为 8+0.8=8.8 ms，加速 10/8.8≈1.136 倍。attention 自身加速 2.5 倍，端到端收益由它原来的占比决定。</p></details></div>
+<div class="article-exercise"><h3>1. 合并两块 softmax</h3><p>两块扫完后的状态分别是 A: \((\ln 2, 1.5, 5)\) 和 B: \((\ln 4, 1.75, 12.5)\)，合并后的输出是多少？</p><details><summary>展开解答</summary><p>以 \(\ln 4\) 为新基准，块 A 的指数和与分子都要乘 \(e^{\ln 2-\ln 4}=1/2\)，变成 \((\ln 4, 0.75, 2.5)\)。两块相加得 \((\ln 4, 2.5, 15)\)，最终输出 \(15/2.5 = 6\)。</p></details></div>
+<div class="article-exercise"><h3>2. 从概率计算分数梯度</h3><p>已知某一行概率 \(P=[0.25, 0.75]\)，上游梯度 \(dP=[2, -1]\)，求 \(D\) 和 \(dS\)。</p><details><summary>展开解答</summary><p>\(D=0.25\times 2+0.75\times(-1)=-0.25\)。代入 \(dS_j=P_j(dP_j-D)\) 得 \(dS=[0.25\times 2.25,\; 0.75\times(-0.75)]=[0.5625, -0.5625]\)，行和恰好为 0。</p></details></div>
+<div class="article-exercise"><h3>3. 整层时间的上限</h3><p>整层原本耗时 10 ms，其中 attention 占 2 ms。优化后 attention 降到 0.8 ms，其余部分不变，整层实际加速多少？</p><details><summary>展开解答</summary><p>优化后整层耗时 \(8+0.8=8.8\text{ ms}\)，整层加速 \(10/8.8\approx 1.136\times\)。尽管 attention 自身快了 \(2.5\times\)，端到端收益依然被其余 80% 的部分卡住了。</p></details></div>
 <h2 id="lab">前向、反向与差分互相对答案</h2>
-<p><a href="/posts/flash-attention/lab.py" download>下载 NumPy 实验</a>并运行 <code>python3 lab.py --length 7 --block 3</code>。实验用完整 softmax 对照在线分块前向，再用损失中心差分核对三份输入梯度，同时覆盖因果与非因果模式。把 block 改为 1、4、8，结果应保持一致；随后分别删掉旧状态 rescale 或梯度中的 \(1/\sqrt d\)，观察哪一组断言最先定位问题。</p>
+<p><a href="/posts/flash-attention/lab.py" download>下载 NumPy 实验脚本</a>，跑一下 <code>python3 lab.py --length 7 --block 3</code>。脚本在 FP64 下用完整矩阵 softmax 对照在线分块前向，再用中心差分核对 \(dQ, dK, dV\)，因果和非因果模式都会跑一遍（同时附带等分数和大分数的边界测试）。你可以试着把 <code>--block</code> 换成 1、4、8，看结果是不是完全一致；再故意删掉前向里旧状态的 rescale 因子，或者删掉反向里的 \(1/\sqrt d\)，观察哪一条断言最先报错。</p>
 <h2 id="references">参考与延伸阅读</h2><ul><li><a href="https://arxiv.org/abs/2205.14135">FlashAttention</a>；<a href="https://arxiv.org/abs/2307.08691">FlashAttention-2</a>；<a href="https://arxiv.org/abs/2407.08608">FlashAttention-3</a>。</li><li><a href="https://tridao.me/blog/2024/flash3/">FlashAttention-3 作者解读</a>：TMA、WGMMA 与 softmax 的交错执行。</li><li><a href="https://github.com/Dao-AILab/flash-attention">FlashAttention 实现与 API</a>：非方形 causal 对齐、硬件与 dtype 支持。</li><li><a href="https://github.com/pytorch/pytorch/issues/110144">PyTorch #110144</a>：缓存解码中非方形 causal mask 的最小复现。</li><li><a href="/posts/scaling-gpu-kernels/">GPU 内核与 FlashAttention</a>：从访存、寄存器到 kernel 实现。</li></ul>
 </article><nav class="series-pager" data-series="systems"></nav></main>
 <footer class="site-footer wrap"><a href="/blog/">← 全部文章</a></footer>
@@ -125,5 +134,5 @@ $$dS_{ij}=P_{ij}\left(dP_{ij}-D_i\right),\qquad D_i=\sum_jP_{ij}dP_{ij}=\sum_c O
 })();
 
 </script>
-<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=4bc4201f8026"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
+<script src="/assets/series.js?v=5467d14ac48a"></script><script src="/assets/post-links.js?v=31e98915d9fb"></script><script src="/assets/posts.js?v=187e642e65a0"></script><script src="/assets/curriculum.js?v=7c93701c5259"></script>
 </body></html>
